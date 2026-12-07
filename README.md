@@ -7,6 +7,8 @@
 > [!WARNING]
 > **仅限授权安全测试使用。** 请仅对您拥有所有权或已获得明确书面授权的目标系统运行本工具。任何未经授权的扫描与利用行为均可能违反当地法律法规。安全策略与漏洞反馈请见 [SECURITY.md](SECURITY.md)。
 
+![dsh-vulfinder 漏洞控制台预览](docs/assets/console-preview.jpg)
+
 ---
 
 ## 核心特性
