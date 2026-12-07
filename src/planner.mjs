@@ -1,0 +1,334 @@
+import { graphOverview, frontier } from './graph.mjs'
+import { loadPrompt } from './prompts.mjs'
+import { isAbortError, throwIfAborted, truncate } from './util.mjs'
+import { ToolRuntime } from './tools/runtime.mjs'
+
+/**
+ * Run one Planner round as a real DSH subagent. When the runtime supports
+ * persistent sessions, subsequent rounds reuse the same Planner session with a
+ * compact incremental delta prompt; otherwise a fresh subagent runs with the
+ * full graph and persisted working notes.
+ */
+export async function runPlannerAgent({ service, signal }) {
+  const store = service.store
+  throwIfAborted(signal)
+  if (store.state.status !== 'running') return { stopped: true }
+  const before = new Set(Object.keys(store.state.intents))
+  const response = typeof service.runPlannerSessionRound === 'function'
+    ? await service.runPlannerSessionRound({
+        buildInitialPrompt: () => plannerAgentPrompt(store.state),
+        buildDeltaPrompt: (watermark, meta) => plannerDeltaPrompt(store.state, watermark, meta),
+        captureWatermark: () => capturePlannerWatermark(store.state),
+        mergeOwnDispatches: (watermark) => mergePlannerOwnDispatches(watermark, store.state),
+        signal,
+      })
+    : await service.runAgent('planner', { prompt: await plannerAgentPrompt(store.state), signal })
+  if (response?.skipped) return response
+  return finishPlannerRound({ service, before, lastText: response?.text ?? '' })
+}
+
+export class PlannerProtocolError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'PlannerProtocolError'
+    this.code = 'PLANNER_PROTOCOL'
+  }
+}
+
+/**
+ * A real tool loop. The model must choose intents or prove the goal; when the
+ * model returns neither, the task is paused instead of fabricating a plan.
+ */
+export async function runPlannerTurn({ service, signal }) {
+  const store = service.store
+  throwIfAborted(signal)
+  if (store.state.status !== 'running') return { stopped: true }
+  const runtime = new ToolRuntime({ store, service, role: 'planner', signal })
+  const system = await loadPrompt('planner')
+  const before = new Set(Object.keys(store.state.intents))
+  const messages = [
+    { role: 'system', content: system },
+    { role: 'user', content: plannerContext(store.state) },
+  ]
+  let lastText = ''
+  const maxTurns = service.config.maxPlannerTurns ?? Infinity
+
+  for (let turn = 1; turn <= maxTurns; turn += 1) {
+    throwIfAborted(signal)
+    service.assertBudget('model')
+    const tools = runtime.definitions()
+    const response = await service.modelCall({
+      role: 'planner',
+      messages,
+      tools,
+      signal,
+    })
+    lastText = response.content ?? ''
+    const calls = response.toolCalls ?? []
+    messages.push(assistantMessage(lastText, calls))
+    if (calls.length === 0) break
+    for (const call of calls) {
+      throwIfAborted(signal)
+      let result
+      try {
+        result = await runtime.execute(call.name, call.arguments)
+      } catch (error) {
+        if (isAbortError(error) || error?.name === 'BudgetError') throw error
+        result = { error: error?.message ?? String(error) }
+      }
+      messages.push(toolMessage(call.id, result))
+      if (store.state.goalMet) break
+    }
+    if (store.state.goalMet) break
+  }
+
+  return finishPlannerRound({ service, before, lastText })
+}
+
+async function finishPlannerRound({ service, before, lastText }) {
+  const store = service.store
+  await store.append({ type: 'stats_added', payload: { patch: { plannerRounds: (store.state.stats.plannerRounds ?? 0) + 1 } } })
+  const trimmed = String(lastText ?? '').trim()
+  if (trimmed) {
+    await store.append({ type: 'planner_round_summary', payload: { summary: truncate(trimmed, 1500) } })
+  }
+  const state = store.state
+  const added = Object.keys(state.intents).filter((id) => !before.has(id)).length
+  if (state.goalMet) return { goalMet: true, added, text: truncate(lastText, 500) }
+
+  const pending = frontier(state)
+  const open = Object.values(state.intents).filter((intent) => ['pending', 'running'].includes(intent.status))
+  const verifying = (service.verifierJobs?.size ?? 0) > 0 || (service.verifierQueue?.length ?? 0) > 0
+  const building = Boolean(service.builderJob) || state.environment?.status === 'building'
+  if (added === 0 && pending.length === 0 && open.length === 0 && !verifying && !building) {
+    throw new PlannerProtocolError(
+      `planner returned no intents while the goal is open (planning text: ${truncate(lastText, 300) || '<empty>'})`,
+    )
+  }
+  return { goalMet: false, added, pending: pending.length, text: truncate(lastText, 500) }
+}
+
+export function capturePlannerWatermark(state) {
+  return {
+    intentSnapshots: new Map(
+      Object.values(state.intents).map((intent) => [
+        intent.id,
+        { status: intent.status, result: intent.result ?? null, attempts: intent.attempts ?? 0 },
+      ]),
+    ),
+    factIds: new Set(Object.keys(state.facts)),
+    findingSnapshots: new Map(
+      Object.values(state.findings).map((finding) => [
+        finding.id,
+        {
+          status: finding.status,
+          severity: finding.severity ?? null,
+          ratingKey: JSON.stringify(finding.rating ?? null),
+          verificationStatus: finding.verification?.status ?? 'unverified',
+          evidenceCount: finding.evidenceIds?.length ?? 0,
+        },
+      ]),
+    ),
+    goalSnapshots: new Map(state.goals.map(goal => [goal.id, goal.status])),
+    envSnapshot: {
+      status: state.environment?.status ?? 'idle',
+      endpointsKey: JSON.stringify(state.environment?.endpoints ?? []),
+      notes: state.environment?.notes ?? '',
+      blocker: state.environment?.blocker ?? null,
+    },
+    hintCount: state.hints.length,
+  }
+}
+
+/**
+ * Absorb Planner's own non-terminal dispatches (newly added pending/running
+ * intents and newly started finding verifications) into the delivery watermark
+ * so Planner does not wake up on its own tool mutations, while preserving any
+ * Worker/Verifier completions, new facts, findings, or hints that arrived
+ * concurrently during Planner inference.
+ */
+export function mergePlannerOwnDispatches(watermark, state) {
+  if (!watermark || !state) return watermark
+  for (const intent of Object.values(state.intents ?? {})) {
+    if (watermark.intentSnapshots.has(intent.id)) continue
+    if (intent.status === 'pending' || intent.status === 'running') {
+      watermark.intentSnapshots.set(intent.id, {
+        status: intent.status,
+        result: intent.result ?? null,
+        attempts: intent.attempts ?? 0,
+      })
+    }
+  }
+  for (const finding of Object.values(state.findings ?? {})) {
+    const prev = watermark.findingSnapshots.get(finding.id)
+    if (!prev) continue
+    const currentStatus = finding.verification?.status ?? 'unverified'
+    if (prev.verificationStatus !== 'verifying' && currentStatus === 'verifying') {
+      prev.verificationStatus = 'verifying'
+    }
+  }
+  if (watermark.envSnapshot && watermark.envSnapshot.status !== 'building' && state.environment?.status === 'building') {
+    watermark.envSnapshot.status = 'building'
+  }
+  return watermark
+}
+
+export function plannerDeltaPrompt(state, watermark, meta = {}) {
+  const intents = Object.values(state.intents)
+  const intentUpdates = intents
+    .filter((intent) => {
+      const prev = watermark?.intentSnapshots?.get(intent.id)
+      if (!prev) return true
+      return prev.status !== intent.status || prev.result !== (intent.result ?? null) || prev.attempts !== (intent.attempts ?? 0)
+    })
+    .map((intent) => ({
+      id: intent.id,
+      summary: intent.summary,
+      status: intent.status,
+      attempts: intent.attempts ?? 0,
+      result: intent.result ?? null,
+    }))
+
+  const newFacts = Object.values(state.facts)
+    .filter((fact) => !watermark?.factIds?.has(fact.id))
+    .map((fact) => ({
+      id: fact.id,
+      summary: fact.summary,
+      confidence: fact.confidence,
+      evidence_ids: fact.evidenceIds,
+      intent_id: fact.intentId,
+    }))
+
+  const findingUpdates = Object.values(state.findings)
+    .filter((finding) => {
+      const prev = watermark?.findingSnapshots?.get(finding.id)
+      if (!prev) return true
+      return prev.status !== finding.status
+        || prev.severity !== (finding.severity ?? null)
+        || prev.ratingKey !== JSON.stringify(finding.rating ?? null)
+        || prev.verificationStatus !== (finding.verification?.status ?? 'unverified')
+        || prev.evidenceCount !== (finding.evidenceIds?.length ?? 0)
+    })
+    .map((finding) => ({
+      id: finding.id,
+      title: finding.title,
+      severity: finding.severity,
+      rating: finding.rating ?? null,
+      status: finding.status,
+      verification: finding.verification ?? { status: 'unverified' },
+      evidence_ids: finding.evidenceIds,
+    }))
+
+  const newHints = state.hints.slice(watermark?.hintCount ?? 0)
+  const goalUpdates = state.goals
+    .filter(goal => watermark?.goalSnapshots?.get(goal.id) !== goal.status)
+    .map(goal => ({ id: goal.id, status: goal.status }))
+  const env = state.environment ?? { status: 'idle', endpoints: [] }
+  const prevEnv = watermark?.envSnapshot
+  const environmentChanged = Boolean(
+    prevEnv
+    && (
+      prevEnv.status !== (env.status ?? 'idle')
+      || prevEnv.endpointsKey !== JSON.stringify(env.endpoints ?? [])
+      || prevEnv.notes !== (env.notes ?? '')
+      || prevEnv.blocker !== (env.blocker ?? null)
+    ),
+  )
+  if (!intentUpdates.length && !newFacts.length && !findingUpdates.length && !newHints.length && !goalUpdates.length && !environmentChanged) return null
+  const workerLimit = meta.workerLimit !== undefined ? meta.workerLimit : state.workerLimit !== undefined ? state.workerLimit : 3
+  const activeWorkers = meta.activeWorkers ?? intents.filter((i) => i.status === 'running').length
+  const queuedWorkers = meta.queuedWorkers ?? 0
+  const delta = {
+    live_status: {
+      active_workers: activeWorkers,
+      queued_workers: queuedWorkers,
+      worker_limit: workerLimit,
+      worker_limit_unlimited: workerLimit === null,
+      available_slots: workerLimit === null ? null : Math.max(0, workerLimit - activeWorkers),
+      open_intents: intents.filter((i) => i.status === 'pending').length,
+      running_intents: intents.filter((i) => i.status === 'running').length,
+      verifying_findings: meta.verifyingCount ?? Object.values(state.findings).filter((f) => f.verification?.status === 'verifying').length,
+      environment_status: env.status ?? 'idle',
+    },
+    ...(intentUpdates.length ? { intent_updates: intentUpdates } : {}),
+    ...(newFacts.length ? { new_facts: newFacts } : {}),
+    ...(findingUpdates.length ? { finding_updates: findingUpdates } : {}),
+    ...(environmentChanged ? { environment_update: env } : {}),
+    ...(newHints.length ? { new_hints: newHints } : {}),
+    ...(goalUpdates.length ? { goal_updates: goalUpdates } : {}),
+  }
+
+  return [
+    `## Incremental update (session round ${meta.sessionRound ?? 2})`,
+    JSON.stringify(delta, null, 2),
+    '',
+    `TASK_ID: ${state.taskId}`,
+  ].join('\n')
+}
+
+export async function plannerAgentPrompt(state) {
+  const system = await loadPrompt('planner')
+  return [
+    system,
+    '',
+    '---',
+    '',
+    plannerContext(state),
+    '',
+    `TASK_ID: ${state.taskId}`,
+    'Every vulfinder role tool requires this task_id. Stay inside the authorized scope.',
+  ].join('\n')
+}
+
+export function plannerContext(state) {
+  const notesBlock = [
+    state.plannerNotes ? `### Persisted notes\n${state.plannerNotes}` : null,
+    state.lastPlannerSummary ? `### Last round summary\n${state.lastPlannerSummary}` : null,
+  ].filter(Boolean)
+  const {
+    task_id: _taskId,
+    goal: _goal,
+    scope: _scope,
+    constraints: _constraints,
+    planner_notes: _plannerNotes,
+    last_planner_summary: _lastSummary,
+    ...graphSnapshot
+  } = graphOverview(state)
+  return [
+    '## Mission',
+    `Goal: ${state.goal}`,
+    `Task directory (read-only): ${state.taskDir ?? '(none supplied)'}`,
+    `Authorized scope: ${JSON.stringify(state.scope ?? [])}`,
+    `Constraints: ${JSON.stringify(state.constraints ?? [])}`,
+    ...(notesBlock.length ? ['', '## Working memory', ...notesBlock] : []),
+    '',
+    '## Current graph snapshot',
+    JSON.stringify(graphSnapshot, null, 2),
+    '',
+    'Runnable intents added via `add_intent` are queued automatically for Workers.',
+  ].join('\n')
+}
+
+function assistantMessage(content, calls) {
+  return {
+    role: 'assistant',
+    content: content ?? '',
+    ...(calls.length
+      ? {
+          tool_calls: calls.map((call) => ({
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+          })),
+        }
+      : {}),
+  }
+}
+
+function toolMessage(id, result) {
+  return {
+    role: 'tool',
+    tool_call_id: id,
+    content: JSON.stringify(result ?? null),
+  }
+}

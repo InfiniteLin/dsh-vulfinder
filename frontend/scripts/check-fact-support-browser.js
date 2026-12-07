@@ -1,0 +1,48 @@
+async (page) => {
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const contract = await page.evaluate(async () => {
+    const {buildGraph, traceNodes} = await import('/src/graph.ts');
+    const {demoSnapshot} = await import('/src/data.ts');
+    const s = structuredClone(demoSnapshot);
+    const finding = s.findings[0];
+    const factId = finding.factIds[0];
+    const original = buildGraph(s);
+    const support = original.edges.find(e => e.source === factId && e.target === finding.id && e.label === '支撑');
+    const originalFinding = original.nodes.find(n => n.id === finding.id);
+    const originalFact = original.nodes.find(n => n.id === factId);
+    s.edges.push({src:factId,dst:finding.id,rel:'supports'});
+    const duplicates = buildGraph(s).edges.filter(e => e.source === factId && e.target === finding.id).length;
+    s.intents.push({id:'intent-after-support',summary:'Recheck finding',status:'pending',parentIds:[finding.id]});
+    const followup = buildGraph(s);
+    const trace = traceNodes('intent-after-support', followup.edges);
+    const continuation = trace.has(factId) && trace.has(finding.id) && trace.has(finding.intentId);
+    const legacy = structuredClone(demoSnapshot);
+    delete legacy.findings[0].factIds;
+    const noGuessedSupport = !buildGraph(legacy).edges.some(e => e.target === finding.id && e.label === '支撑');
+    legacy.findings[0].factIds = ['missing-fact', legacy.intents[0].id];
+    const noInvalidSupport = !buildGraph(legacy).edges.some(e => e.target === finding.id && e.label === '支撑');
+    return {supported:!!support && originalFinding.x > originalFact.x, duplicates, continuation, noGuessedSupport, noInvalidSupport};
+  });
+  check(contract.supported && contract.duplicates === 1, 'support facts should precede findings and connect once');
+  check(contract.continuation, 'trace should retain support facts through a finding-derived intent');
+  check(contract.noGuessedSupport && contract.noInvalidSupport, 'legacy and invalid references must not create support edges');
+  await page.setViewportSize({width:1100,height:900});
+  await page.getByRole('button',{name:'图谱视图',exact:true}).click();
+  await page.getByRole('button',{name:'显示完整图谱'}).click();
+  const support = page.locator('.vf-support-edge[data-source="fact-03"][data-target="finding-01"]');
+  const origin = page.locator('.vf-origin-edge[data-source="intent-03"][data-target="finding-01"]');
+  check(await support.count() === 1 && await origin.count() === 1, 'origin and support should both render');
+  check(await support.locator('text').textContent() === '支撑', 'support label');
+  check(await origin.locator('path').evaluate(el => getComputedStyle(el).strokeDasharray !== 'none'), 'origin should be dashed');
+  check(await support.locator('path').evaluate(el => getComputedStyle(el).strokeDasharray === 'none'), 'support should be solid');
+  await page.locator('.vf-node.k-finding').click();
+  check(await support.locator('path.traced').count() === 1, 'selecting finding should trace supporting facts');
+  const fact = page.locator('.vf-support-fact').filter({hasText:'退出登录仅清除客户端 Cookie'});
+  check(await fact.count() === 1, 'finding details should list the explicit supporting fact');
+  await fact.click();
+  check(await page.locator('.vf-node.k-fact.is-selected').count() === 1, 'support fact should be navigable');
+  check((await page.locator('.vf-detail').innerText()).includes('evidence-demo-01'), 'fact details should expose evidence indices');
+  await page.getByRole('button',{name:'关闭节点详情'}).click();
+  await page.getByRole('button',{name:'显示完整图谱'}).click();
+  await page.screenshot({path:'output/playwright/fact-support.png'});
+}

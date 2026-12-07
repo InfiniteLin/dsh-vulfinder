@@ -1,0 +1,118 @@
+import path from 'node:path'
+import { readFile, mkdir, writeFile, unlink, access } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { atomicWriteJson } from './util.mjs'
+import { normalizeWorkerLimit } from './worker-limits.mjs'
+import { normalizeRoleModels } from './role-models.mjs'
+
+const managers = new Map()
+const key = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+const unique = paths => [...new Map(paths.map(value => [key(value), path.resolve(value)])).values()]
+
+export function storageSettingsFor(defaultDir = process.cwd()) {
+  const id = key(defaultDir)
+  if (!managers.has(id)) managers.set(id, new StorageSettings(defaultDir))
+  return managers.get(id)
+}
+
+// This file stays at the original plugin root so a restart can locate the
+// selected storage root. Existing tasks keep their own immutable store.root.
+export class StorageSettings {
+  constructor(defaultDir = process.cwd()) {
+    this.defaultDir = path.resolve(defaultDir)
+    this.file = path.join(this.defaultDir, 'console-settings.json')
+    this.writes = Promise.resolve()
+  }
+
+  async get() {
+    let config = {}
+    try { config = JSON.parse(await readFile(this.file, 'utf8')) }
+    catch (error) { if (error.code !== 'ENOENT') throw new Error(`无法读取存储设置：${error.message}`) }
+    const storageDir = this.validate(config.storageDir ?? this.defaultDir)
+    const history = Array.isArray(config.storageRoots) ? config.storageRoots.map(value => this.validate(value)) : []
+    return {
+      storageDir,
+      tasksDir: path.join(storageDir, 'tasks'),
+      defaultDir: this.defaultDir,
+      settingsFile: this.file,
+      storageRoots: unique([storageDir, this.defaultDir, ...history]),
+      defaultWorkerLimit: normalizeWorkerLimit(config.defaultWorkerLimit),
+      defaultRoleModels: normalizeRoleModels(config.defaultRoleModels),
+    }
+  }
+
+  validate(input) {
+    if (typeof input !== 'string' || !input.trim() || /[\x00-\x1f]/.test(input)) throw new Error('请输入有效的绝对目录路径')
+    const value = input.trim()
+    if (!path.isAbsolute(value) || (process.platform === 'win32' && path.parse(value).root === path.sep)) {
+      throw new Error('保存目录必须是绝对路径，例如 D:\\Vulfinder')
+    }
+    return path.resolve(value)
+  }
+
+  save(input) {
+    const operation = this.writes.then(async () => {
+      const storageDir = this.validate(input)
+      const previous = await this.get()
+      const probe = path.join(storageDir, `.vulfinder-write-check-${randomUUID()}`)
+      let created = false
+      try {
+        await mkdir(storageDir, { recursive: true })
+        await writeFile(probe, '', { flag: 'wx' })
+        created = true
+      } catch (error) { throw new Error(`目录无法创建或写入：${error.message}`) }
+      finally { if (created) await unlink(probe) }
+      await atomicWriteJson(this.file, {
+        version: 1, storageDir,
+        storageRoots: unique([...previous.storageRoots, storageDir]),
+        defaultWorkerLimit: previous.defaultWorkerLimit,
+        defaultRoleModels: previous.defaultRoleModels,
+      })
+      return this.get()
+    })
+    this.writes = operation.catch(() => {})
+    return operation
+  }
+
+  async findTaskRoot(taskId) {
+    if (!/^[A-Za-z0-9_-]+$/.test(taskId)) throw new Error('invalid taskId')
+    const { storageRoots } = await this.get()
+    for (const root of storageRoots) {
+      for (const name of ['state.json', 'events.jsonl']) {
+        try { await access(path.join(root, 'tasks', taskId, name)); return root }
+        catch (error) { if (error.code !== 'ENOENT') throw error }
+      }
+    }
+    throw new Error(`task not found: ${taskId}`)
+  }
+
+  saveDefaultWorkerLimit(input) {
+    const limit = normalizeWorkerLimit(input)
+    const operation = this.writes.then(async () => {
+      const previous = await this.get()
+      await atomicWriteJson(this.file, {
+        version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
+        defaultWorkerLimit: limit,
+        defaultRoleModels: previous.defaultRoleModels,
+      })
+      return this.get()
+    })
+    this.writes = operation.catch(() => {})
+    return operation
+  }
+
+  saveDefaultRoleModels(input) {
+    const roleModels = normalizeRoleModels(input)
+    const operation = this.writes.then(async () => {
+      const previous = await this.get()
+      await atomicWriteJson(this.file, {
+        version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
+        defaultWorkerLimit: previous.defaultWorkerLimit,
+        defaultRoleModels: roleModels,
+      })
+      return this.get()
+    })
+    this.writes = operation.catch(() => {})
+    return operation
+  }
+}

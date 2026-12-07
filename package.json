@@ -1,0 +1,43 @@
+{
+  "name": "dsh-vulfinder",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DSH-native Planner/Worker vulnerability-finding plugin (ARTEX port)",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./client": "./client/index.js"
+  },
+  "files": [
+    "src",
+    "client",
+    "prompts",
+    "scripts",
+    "cordis.patch.yml",
+    "README.md",
+    "NOTICE",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test --experimental-test-isolation=none test/*.test.mjs",
+    "cli": "node scripts/cli.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

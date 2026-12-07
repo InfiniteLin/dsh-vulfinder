@@ -1,0 +1,60 @@
+dsh-vulfinder
+=============
+
+This project is a from-scratch DSH (DeepSeek Harness) plugin written in JavaScript.
+It is a port/adaptation of ideas, prompt contracts, and graph invariants from ARTEX;
+it is not a verbatim copy of ARTEX and does not embed the ARTEX Go/PostgreSQL/Next.js runtime.
+
+Upstream / source
+-----------------
+ARTEX (module github.com/Autumn-27/artex), local checkout used for study:
+  D:\github\挖漏工具\ARTEX-main\ARTEX-main
+  https://github.com/Autumn-27/artex
+
+ARTEX is licensed under the GNU Affero General Public License, version 3
+(AGPL-3.0). The full license text is in ./LICENSE (copied verbatim from
+ARTEX-main\ARTEX-main\LICENSE). Copyright in the original work remains with
+ARTEX and its contributors; the upstream license file does not carry a separate
+project copyright line.
+
+What was adapted
+----------------
+The following files contain rewritten/adapted material, not literal copies:
+
+  prompts/planner.md
+    Adapted from ARTEX Planner role instructions (agent/planner.go, planner
+    default prompt): goal verification, intent batching, parent/evidence rules,
+    depth-first direction selection. Rewritten for DSH tools and event model.
+
+  prompts/worker.md
+    Adapted from ARTEX Worker role instructions (agent/worker.go): one intent
+    per run, write-back discipline, evidence before finding, capability gaps.
+    Rewritten for DSH tools and scope/budget guards.
+
+  docs/implementation-plan.md
+    Cites ARTEX interfaces and describes the port. Design text is original.
+
+  src/*.mjs
+    Original JavaScript implementation. It reimplements the intent/fact/finding
+    graph semantics and the "rebuild tools per run" assembly pattern observed in
+    ARTEX (agent/assembly.go, server/assembly.go), without copying Go code.
+
+No ARTEX Go source files, frontend assets, database schema dumps, or container
+images are included in this repository.
+
+Why AGPL-3.0
+------------
+Because the adapted prompts and design are derived from AGPL-3.0 ARTEX, this
+project is distributed under AGPL-3.0 as a whole. See README.md "License".
+
+Source availability
+-------------------
+If you run a modified version of this plugin as a network service, AGPL-3.0
+requires that users be offered the corresponding source. Keep this NOTICE,
+LICENSE, and the prompts together with any distribution, and publish the
+modified source at the location you use to offer the service.
+
+No warranty
+-----------
+This software is provided "as is", without warranty of any kind. It is intended
+for authorized security testing only.

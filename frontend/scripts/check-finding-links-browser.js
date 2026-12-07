@@ -1,0 +1,46 @@
+async (page) => {
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const contract = await page.evaluate(async () => {
+    const { buildGraph, traceNodes } = await import('/src/graph.ts');
+    const { demoSnapshot } = await import('/src/data.ts');
+    const snapshot = structuredClone(demoSnapshot);
+    const finding = snapshot.findings[0];
+    const original = buildGraph(snapshot);
+    const sourceEdge = original.edges.find(e => e.source === finding.intentId && e.target === finding.id);
+    const hasSource = !!sourceEdge;
+    snapshot.edges.push({src:finding.intentId,dst:finding.id,rel:'yields'});
+    const duplicates = buildGraph(snapshot).edges.filter(e => e.source === finding.intentId && e.target === finding.id).length;
+    snapshot.intents.push({id:'intent-followup-finding',summary:'Verify this finding',status:'pending',parentIds:[finding.id]});
+    const followup = buildGraph(snapshot);
+    const findingNode = followup.nodes.find(n => n.id === finding.id);
+    const child = followup.nodes.find(n => n.id === 'intent-followup-finding');
+    const trace = traceNodes(child.id, followup.edges);
+    const hasFollowup = child.x > findingNode.x && trace.has(finding.intentId) && trace.has(finding.id);
+    const legacy = structuredClone(demoSnapshot);
+    delete legacy.findings[0].intentId;
+    delete legacy.findings[0].factIds;
+    const noFabricatedLink = !buildGraph(legacy).edges.some(e => e.target === finding.id);
+    legacy.findings[0].intentId = 'missing-source-intent';
+    const noDanglingLink = !buildGraph(legacy).edges.some(e => e.target === finding.id);
+    return {hasSource,duplicates,hasFollowup,noFabricatedLink,noDanglingLink};
+  });
+  check(contract.hasSource && contract.duplicates === 1, 'finding origin should connect once, including when explicit edges duplicate it');
+  check(contract.hasFollowup, 'finding should support a downstream intent and retain its upstream trace');
+  check(contract.noFabricatedLink && contract.noDanglingLink, 'missing origins must not create arbitrary or dangling links');
+  await page.setViewportSize({width:1100,height:900});
+  await page.getByRole('button',{name:'图谱视图',exact:true}).click();
+  await page.getByRole('button',{name:'显示完整图谱'}).click();
+  const edge = page.locator('.vf-edges g[data-source="intent-03"][data-target="finding-01"]');
+  check(await edge.count() === 1, 'finding link must be rendered');
+  check(await edge.getAttribute('class').then(value => value.includes('vf-finding-edge')), 'finding link should have its own visual style');
+  check(await edge.locator('text').textContent() === '发现', 'finding link should explain the relationship');
+  await page.locator('.vf-node.k-finding').click();
+  check(await edge.locator('path.traced').count() === 1, 'selecting finding should highlight its incoming link');
+  const relation = page.locator('.vf-detail .vf-relations button').filter({hasText:'检查会话令牌的失效机制'});
+  check(await relation.count() === 1, 'finding details must expose the source intent');
+  await relation.click();
+  check(await page.locator('.vf-node.k-intent.is-selected strong').textContent() === '检查会话令牌的失效机制', 'source relation should navigate to the originating intent');
+  await page.getByRole('button',{name:'关闭节点详情'}).click();
+  await page.getByRole('button',{name:'显示完整图谱'}).click();
+  await page.screenshot({path:'output/playwright/finding-links.png'});
+}

@@ -1,0 +1,460 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { ensureFindingReport } from './finding-reports.mjs'
+import { composeProjectFor } from './env-docker.mjs'
+import { normalizeWorkerLimit } from './worker-limits.mjs'
+import { normalizeRoleModels } from './role-models.mjs'
+import {
+  abortError,
+  atomicWriteJson,
+  ensureDir,
+  isAbortError,
+  newId,
+  nowIso,
+  parseJson,
+  sleep,
+  throwIfAborted,
+} from './util.mjs'
+
+function baseState(task) {
+  return {
+    version: 1,
+    taskId: task.taskId,
+    title: task.title ?? null,
+    goal: task.goal,
+    taskDir: task.taskDir ?? null,
+    workerLimit: normalizeWorkerLimit(task.workerLimit),
+    scope: task.scope,
+    constraints: task.constraints ?? [],
+    model: task.model ?? null,
+    roleModels: normalizeRoleModels(task.roleModels),
+    status: 'running',
+    reason: null,
+    owner: null,
+    createdAt: task.createdAt ?? nowIso(),
+    updatedAt: nowIso(),
+    seq: 0,
+    goalMet: false,
+    goals: [],
+    intents: {},
+    facts: {},
+    findings: {},
+    assets: {},
+    evidence: {},
+    environment: {
+      status: 'idle',
+      composeProject: composeProjectFor(task.taskId),
+      targetSubdir: null,
+      instructions: null,
+      endpoints: [],
+      containers: [],
+      credentials: [],
+      notes: '',
+      blocker: null,
+      updatedAt: null,
+    },
+    edges: [],
+    milestones: [],
+    hints: [],
+    plannerNotes: '',
+    plannerNotesUpdatedAt: null,
+    lastPlannerSummary: '',
+    plannerSessionId: null,
+    usage: { calls: 0, inputTokens: 0, outputTokens: 0 },
+    stats: { plannerRounds: 0, workerRuns: 0, toolCalls: 0, plannerToolCalls: 0, workerToolCalls: {} },
+  }
+}
+
+const DEFERRED_SNAPSHOT_EVENTS = new Set(['tool_call', 'stats_added', 'model_used'])
+const META_EVENTS = new Set(['task_created', 'task_patch', 'goal_met', 'goal_added'])
+
+function addEdge(state, src, dst, rel) {
+  if (!src || !dst || src === dst) return
+  if (!Array.isArray(state.edges)) state.edges = []
+  if (state.edges.some((edge) => edge.src === src && edge.dst === dst && edge.rel === rel)) return
+  state.edges.push({ src, dst, rel })
+}
+
+function serializeSnapshot(state) {
+  const findings = {}
+  for (const [id, finding] of Object.entries(state.findings ?? {})) {
+    if (!finding || typeof finding !== 'object') continue
+    const { reportMarkdown, ...rest } = finding
+    findings[id] = reportMarkdown
+      ? { ...rest, hasAgentReport: true }
+      : { ...rest }
+  }
+  return JSON.parse(JSON.stringify({ ...state, findings }))
+}
+
+function taskMetaFromState(state) {
+  return {
+    taskId: state.taskId,
+    title: state.title ?? null,
+    status: state.status,
+    reason: state.reason ?? null,
+    goal: state.goal,
+    goalMet: Boolean(state.goalMet),
+    updatedAt: state.updatedAt,
+  }
+}
+
+export function applyEvent(state, event) {
+  const payload = event.payload ?? {}
+  state.seq = event.seq
+  state.updatedAt = event.at
+  switch (event.type) {
+    case 'task_created': {
+      const { seq: _seq, ...task } = payload.task ?? {}
+      Object.assign(state, task)
+      state.createdAt = task.createdAt ?? state.createdAt
+      break
+    }
+    case 'goal_added':
+      state.goals.push(payload.goal)
+      break
+    case 'goal_met': {
+      const goal = state.goals.find((item) => item.id === payload.goalId)
+      if (goal) {
+        goal.status = 'met'
+        goal.evidenceId = payload.evidenceId
+        goal.reason = payload.reason
+        goal.metAt = event.at
+      }
+      state.goalMet = state.goals.every((item) => item.status === 'met')
+      if (payload.evidenceId) addEdge(state, payload.evidenceId, `task:${state.taskId}`, 'proves')
+      break
+    }
+    case 'intent_added': {
+      const intent = payload.intent
+      state.intents[intent.id] = intent
+      if (Array.isArray(intent.parentIds) && intent.parentIds.length > 0) {
+        for (const parentId of intent.parentIds) addEdge(state, parentId, intent.id, 'derived_from')
+      } else {
+        addEdge(state, `task:${state.taskId}`, intent.id, 'spawns')
+      }
+      break
+    }
+    case 'intent_patch': {
+      const intent = state.intents[payload.id]
+      if (intent) Object.assign(intent, payload.patch, { updatedAt: event.at })
+      break
+    }
+    case 'fact_added': {
+      const fact = payload.fact
+      state.facts[fact.id] = fact
+      if (fact.intentId) addEdge(state, fact.intentId, fact.id, 'yields')
+      break
+    }
+    case 'finding_added': {
+      const finding = payload.finding
+      state.findings[finding.id] = finding
+      if (finding.intentId) addEdge(state, finding.intentId, finding.id, 'yields')
+      for (const factId of finding.factIds ?? []) addEdge(state, factId, finding.id, 'supports')
+      break
+    }
+    case 'finding_updated': {
+      const finding = state.findings[payload.id]
+      if (finding) {
+        Object.assign(finding, payload.patch, { updatedAt: event.at })
+        for (const factId of finding.factIds ?? []) addEdge(state, factId, finding.id, 'supports')
+      }
+      break
+    }
+    case 'planner_notes_updated':
+      state.plannerNotes = String(payload.notes ?? '')
+      state.plannerNotesUpdatedAt = event.at
+      break
+    case 'planner_round_summary':
+      state.lastPlannerSummary = String(payload.summary ?? '')
+      break
+    case 'asset_added':
+      state.assets[payload.asset.id] = payload.asset
+      break
+    case 'evidence_added':
+      state.evidence[payload.evidence.id] = payload.evidence
+      break
+    case 'environment_updated':
+      state.environment = {
+        ...(state.environment ?? { status: 'idle', composeProject: composeProjectFor(state.taskId), endpoints: [], containers: [], credentials: [] }),
+        ...(payload.patch ?? {}),
+        updatedAt: event.at,
+      }
+      break
+    case 'task_patch':
+      Object.assign(state, payload.patch)
+      break
+    case 'milestone':
+      state.milestones.push({
+        seq: event.seq,
+        at: event.at,
+        name: payload.name ?? payload.kind,
+        detail: payload.detail ?? null,
+        data: payload.data ?? null,
+      })
+      break
+    case 'hint':
+      state.hints.push({ seq: event.seq, at: event.at, text: payload.text })
+      break
+    case 'model_failed':
+      state.lastModelError = {
+        at: event.at,
+        role: payload.role,
+        message: payload.message,
+        attempts: payload.attempts,
+      }
+      break
+    case 'tool_call':
+      state.stats.toolCalls = (state.stats.toolCalls ?? 0) + 1
+      if (payload.role === 'planner') {
+        state.stats.plannerToolCalls = (state.stats.plannerToolCalls ?? 0) + 1
+      } else if (payload.role === 'worker' && payload.intentId) {
+        const byIntent = (state.stats.workerToolCalls ??= {})
+        byIntent[payload.intentId] = (byIntent[payload.intentId] ?? 0) + 1
+      }
+      break
+    case 'model_used':
+      state.usage = {
+        calls: (state.usage?.calls ?? 0) + 1,
+        inputTokens: (state.usage?.inputTokens ?? 0) + (payload.usage?.inputTokens ?? 0),
+        outputTokens: (state.usage?.outputTokens ?? 0) + (payload.usage?.outputTokens ?? 0),
+      }
+      break
+    case 'stats_added':
+      Object.assign(state.stats, payload.patch ?? {})
+      break
+    default:
+      break
+  }
+}
+
+export class TaskStore {
+  constructor(root, taskId) {
+    this.root = root
+    this.taskId = taskId
+    this.dir = path.join(root, 'tasks', taskId)
+    this.stateFile = path.join(this.dir, 'state.json')
+    this.metaFile = path.join(this.dir, 'meta.json')
+    this.eventsFile = path.join(this.dir, 'events.jsonl')
+    this.state = null
+    this.waiters = new Set()
+    this.writeChain = Promise.resolve()
+    this.snapshotDirty = false
+    this.snapshotTimer = null
+    this.snapshotDelayMs = 250
+  }
+
+  static async create(root, task) {
+    const store = new TaskStore(root, task.taskId)
+    await ensureDir(store.dir)
+    await ensureDir(path.join(store.dir, 'artifacts'))
+    await ensureDir(path.join(store.dir, 'env'))
+    await ensureDir(path.join(store.dir, 'runs'))
+    store.state = baseState(task)
+    await store.append({
+      type: 'task_created',
+      payload: { task: { ...store.state } },
+    })
+    return store
+  }
+
+  async open() {
+    const snapshot = await readSnapshot(this.stateFile)
+    if (snapshot) {
+      this.state = snapshot
+      const events = await this.readEvents()
+      for (const event of events) {
+        if (event.seq > this.state.seq) applyEvent(this.state, event)
+      }
+    } else {
+      const events = await this.readEvents()
+      if (events.length === 0) throw new Error(`task not found: ${this.taskId}`)
+      const base = events.find((event) => event.type === 'task_created')
+      if (!base) throw new Error(`task has no task_created event: ${this.taskId}`)
+      this.state = baseState({
+        taskId: this.taskId,
+        title: base.payload.task.title ?? null,
+        goal: base.payload.task.goal ?? '',
+        taskDir: base.payload.task.taskDir ?? null,
+        workerLimit: normalizeWorkerLimit(base.payload.task.workerLimit),
+        scope: base.payload.task.scope ?? {},
+        constraints: base.payload.task.constraints ?? [],
+        model: base.payload.task.model ?? null,
+        createdAt: base.payload.task.createdAt,
+      })
+      for (const event of events) applyEvent(this.state, event)
+    }
+    // Reports are derived artifacts: backfill older findings without changing
+    // task events, verification status, ownership or scheduler lifecycle.
+    for (const finding of Object.values(this.state.findings)) await ensureFindingReport(this, finding)
+    return this
+  }
+
+  async append(event) {
+    throwIfAborted(event.signal)
+    const seq = (this.state?.seq ?? 0) + 1
+    const full = {
+      seq,
+      at: nowIso(),
+      type: event.type,
+      taskId: this.taskId,
+      payload: event.payload ?? {},
+    }
+    if (!this.state) {
+      throw new Error('store not initialized')
+    }
+    applyEvent(this.state, full)
+    const deferSnapshot = DEFERRED_SNAPSHOT_EVENTS.has(event.type)
+    const writeMeta = META_EVENTS.has(event.type)
+    const snapshot = deferSnapshot ? null : serializeSnapshot(this.state)
+    const meta = writeMeta ? taskMetaFromState(this.state) : null
+    if (!deferSnapshot) {
+      this.clearSnapshotTimer()
+      this.snapshotDirty = false
+    } else {
+      this.snapshotDirty = true
+    }
+    this.writeChain = this.writeChain.then(async () => {
+      await fs.appendFile(this.eventsFile, `${JSON.stringify(full)}\n`, 'utf8')
+      if (snapshot) await atomicWriteJson(this.stateFile, snapshot)
+      if (meta) await atomicWriteJson(this.metaFile, meta)
+    })
+    await this.writeChain
+    if (deferSnapshot) this.scheduleSnapshotFlush()
+    this.notify()
+    return full
+  }
+
+  clearSnapshotTimer() {
+    if (this.snapshotTimer) {
+      clearTimeout(this.snapshotTimer)
+      this.snapshotTimer = null
+    }
+  }
+
+  scheduleSnapshotFlush() {
+    if (this.snapshotTimer || !this.snapshotDirty) return
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = null
+      void this.flush().catch(() => {})
+    }, this.snapshotDelayMs)
+    this.snapshotTimer.unref?.()
+  }
+
+  async flush() {
+    this.clearSnapshotTimer()
+    if (!this.state) {
+      await this.writeChain
+      return
+    }
+    if (this.snapshotDirty) {
+      this.snapshotDirty = false
+      const snapshot = serializeSnapshot(this.state)
+      const meta = taskMetaFromState(this.state)
+      this.writeChain = this.writeChain.then(async () => {
+        await atomicWriteJson(this.stateFile, snapshot)
+        await atomicWriteJson(this.metaFile, meta)
+      })
+    }
+    await this.writeChain
+  }
+
+  async findPersistedReportMarkdown(findingId) {
+    const events = await this.readEvents()
+    let markdown = null
+    for (const event of events) {
+      if (event.type === 'finding_added' && event.payload?.finding?.id === findingId && event.payload.finding.reportMarkdown) {
+        markdown = event.payload.finding.reportMarkdown
+      } else if (event.type === 'finding_updated' && event.payload?.id === findingId && event.payload?.patch?.reportMarkdown) {
+        markdown = event.payload.patch.reportMarkdown
+      }
+    }
+    return markdown
+  }
+
+  notify() {
+    for (const waiter of this.waiters) waiter()
+  }
+
+  async readEvents() {
+    try {
+      const text = await fs.readFile(this.eventsFile, 'utf8')
+      return text
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => parseJson(line))
+        .filter(Boolean)
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      throw error
+    }
+  }
+
+  async eventsSince(seq = 0) {
+    return (await this.readEvents()).filter((event) => event.seq > seq)
+  }
+
+  async waitFor(predicate, { timeoutMs = 30_000, signal } = {}) {
+    if (predicate(this.state)) return this.state
+    return new Promise((resolve, reject) => {
+      const started = Date.now()
+      let timer
+      const finish = (error) => {
+        clearTimeout(timer)
+        clearInterval(interval)
+        this.waiters.delete(check)
+        signal?.removeEventListener('abort', onAbort)
+        if (error) reject(error)
+        else resolve(this.state)
+      }
+      const check = () => {
+        if (signal?.aborted) return finish(abortError())
+        if (predicate(this.state)) return finish()
+        if (Date.now() - started >= timeoutMs) {
+          return finish(Object.assign(new Error(`wait timeout after ${timeoutMs}ms`), { code: 'WAIT_TIMEOUT' }))
+        }
+      }
+      const onAbort = () => finish(abortError())
+      const interval = setInterval(check, 40)
+      timer = setTimeout(check, timeoutMs + 20)
+      this.waiters.add(check)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      check()
+    })
+  }
+
+  async patchTask(patch) {
+    return this.append({ type: 'task_patch', payload: { patch } })
+  }
+
+  snapshot() {
+    return JSON.parse(JSON.stringify(this.state))
+  }
+
+  async close() {
+    await this.flush().catch(() => {})
+    this.waiters.clear()
+  }
+}
+
+async function readSnapshot(file) {
+  try {
+    return JSON.parse(await fs.readFile(file, 'utf8'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    if (error instanceof SyntaxError) return null
+    throw error
+  }
+}
+
+export async function listTaskIds(root) {
+  try {
+    const entries = await fs.readdir(path.join(root, 'tasks'), { withFileTypes: true })
+    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+export { baseState, sleep, isAbortError }

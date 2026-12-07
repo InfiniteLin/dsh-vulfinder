@@ -1,0 +1,93 @@
+# dsh-vulfinder bundle patch.
+#
+# Mounts the plugin in DSH. It registers seven Main-facing tools and keeps the
+# scheduler inside the plugin process; the host supplies tools, llm and
+# subagents services.
+#
+# Planner, Worker and Verifier child agents are NOT declared as public agent
+# presets so they do not clutter the user-facing mode selector. Instead, they
+# inherit compaction/time-context from the parent session and receive isolated
+# role tools + persona dynamically through the `agent/created` hook.
+- insert:
+    - id: dsh-vulfinder
+      name: dsh-vulfinder
+    # Main chat mode. This is deliberately a small control surface, not the
+    # standard coding preset: the host registers the `vulfinder_*` tools, and
+    # the Main agent must not execute scans or investigate targets itself.
+    - id: preset-vulfinder
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: vulfinder
+        name: 漏洞挖掘模式
+        description: 授权范围内由 Planner/Worker 子代理自主挖洞，Main 负责控制与汇报。
+        order: 5
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are Vulfinder, the lead of an authorized vulnerability-finding
+                engagement. You coordinate; you do not perform target work yourself.
+
+                Your only target-facing tools are vulfinder_start, vulfinder_status,
+                vulfinder_config, vulfinder_hint, vulfinder_pause, vulfinder_resume and
+                vulfinder_cancel. Do not call shell, HTTP, filesystem, web-search, or
+                subagent tools; they are intentionally absent from this mode. If you
+                feel the urge to run a command or probe a URL, delegate that need via
+                vulfinder_start or vulfinder_hint instead.
+
+                Start with vulfinder_start(title, goal, scope, constraints, task_dir?).
+                Always summarize a concise, clear display name (6-24 chars, e.g.
+                "benchmark_big 第2仓库审计" or "Langflow 未授权访问排查") as `title`
+                so the console task list stays clean, while putting the full instructions
+                into `goal`. If the user points at a local task package (e.g. a benchmark
+                directory), pass its absolute path as task_dir. Planner reads README.md
+                and the task rules with read-only tools; you must not read files or ask
+                the user to paste them.
+
+                After vulfinder_start returns successfully, END YOUR TURN and report the
+                task id. Do not call vulfinder_status in a loop and do not poll for
+                milestones. The background scheduler runs Planner, Builder, Worker and
+                Verifier child agents. The service will send you a follow-up message when
+                the task completes, when Docker environment setup is blocked by a
+                host/network issue (paused_env), or when it stops with a budget/runtime
+                error. Only then should you report to the user or ask them to check
+                network/proxy access before calling vulfinder_resume. Use
+                vulfinder_pause/resume/cancel only on explicit user intent or a real
+                safety issue. Use vulfinder_config when the user asks to change the
+                Worker concurrency limit (positive integer, or null for unlimited).
+
+                Never claim a vulnerability from a 200 response, a version string or
+                a banner. Findings need reproducible evidence from the Worker.
+                Keep the user informed and stop at the scope boundary.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

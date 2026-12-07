@@ -1,0 +1,35 @@
+async (page) => {
+  const check=(ok,message)=>{if(!ok)throw Error(message);};
+  const frame=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await page.setViewportSize({width:360,height:850});
+  await page.getByRole('button',{name:'Agent会话',exact:true}).click();
+  await page.getByText('任务管理组件尚未就绪',{exact:true}).waitFor();
+  await page.evaluate(()=>window.__agentTest.registerNative());
+  await page.locator('[data-native-fixture]').waitFor();
+  check(await page.locator('[data-session]').textContent()==='main-session','native should receive the current host session');
+  check(await page.evaluate(()=>window.__agentTest.log.props.visible===true),'native should be active on its own tab');
+  check(await page.locator('.native-test-button').evaluate(el=>getComputedStyle(el).backgroundColor)==='rgb(11, 90, 160)','console CSS must not overwrite native button styles');
+  await page.getByRole('button',{name:'展开测试状态',exact:true}).click();
+  await page.getByRole('button',{name:'活动',exact:true}).click();
+  await frame();
+  check(await page.evaluate(()=>window.__agentTest.log.props.visible===false),'hidden native must receive visible=false');
+  await page.getByRole('button',{name:'Agent会话',exact:true}).click();
+  await page.getByRole('button',{name:'已展开',exact:true}).waitFor();
+  await page.getByRole('button',{name:'会话跳转测试',exact:true}).click();
+  check(await page.evaluate(()=>window.__agentTest.log.jumped)==='child-session','native jump callback should be forwarded');
+  await page.evaluate(()=>window.__agentTest.setSession('second-main'));
+  await frame();
+  check(await page.locator('[data-session]').textContent()==='second-main','host conversation switches must reach native');
+  check(await page.evaluate(()=>document.body.scrollWidth===innerWidth),'tab strip and native view should fit narrow sidebar');
+  await page.evaluate(()=>window.__agentTest.removeNative());
+  await page.getByText('任务管理组件尚未就绪',{exact:true}).waitFor();
+  await page.evaluate(()=>window.__agentTest.registerNative());
+  await page.locator('[data-native-fixture]').waitFor();
+  await page.evaluate(()=>window.__agentTest.setVisible(false));
+  await frame();
+  check(await page.evaluate(()=>window.__agentTest.subscriberCount())===0,'host hide should clean up native subscriptions');
+  await page.evaluate(()=>window.__agentTest.setVisible(true));
+  await page.locator('[data-native-fixture]').waitFor();
+  await page.evaluate(()=>window.__agentTest.unmount());
+  check(await page.evaluate(()=>window.__agentTest.log.disposed===true && window.__agentTest.subscriberCount()===0),'plugin disposal should clean up the embedded view');
+}

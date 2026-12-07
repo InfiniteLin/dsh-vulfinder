@@ -1,0 +1,34 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# plugin runtime state / task artifacts
+.vulfinder/
+*.vulfinder/
+owner.lock
+events.jsonl
+state.json
+console-settings.json
+
+# build output (regenerate with `npm run build`)
+frontend/dist/
+frontend/output/
+frontend/.playwright-cli/
+frontend/.vite/
+
+# benchmark / scan output must never be committed
+挖漏测试/
+
+# local scratch
+.tmp/
+*.log
+*.bak
+*.bak2
+.acl-recovery/
+acl-recovery/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
