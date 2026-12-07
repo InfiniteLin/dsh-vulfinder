@@ -74,6 +74,6 @@ npm run build
 
 ## 验证
 
-`npm run check` 检查 TypeScript；`npm run build` 检查网页和侧栏两种产物。浏览器检查记录见 `QA.md`。
+`npm run check` 检查 TypeScript；`npm run build` 检查网页和侧栏两种产物。
 
 许可沿用项目 AGPL-3.0-only，见项目根目录 `LICENSE` 与 `NOTICE`。
