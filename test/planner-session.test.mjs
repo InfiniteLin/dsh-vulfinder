@@ -613,3 +613,49 @@ test('planner-spawned Worker completion notifies once after releasing slot and n
   assert.equal(plannerCalls, 3)
   assert.equal(service.store.state.stats.plannerRounds, 3)
 })
+
+test('plannerDeltaPrompt emits synthesis checkpoint only when all intents settle with an open goal', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-synthesis-checkpoint-'))
+  const store = await TaskStore.create(dir, {
+    taskId: 'task-synthesis',
+    goal: 'Audit target application for high-impact vulnerabilities',
+    scope: ['127.0.0.1'],
+  })
+  t.after(async () => {
+    await store.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const { intent: i1 } = await addIntent(store, { summary: 'Map unauthenticated routes' }, 'planner')
+  const { intent: i2 } = await addIntent(store, { summary: 'Inspect upload handlers' }, 'planner')
+  await patchIntent(store, i1.id, { status: 'running' })
+  await patchIntent(store, i2.id, { status: 'running' })
+  const watermark1 = capturePlannerWatermark(store.state)
+
+  // Worker 1 finishes while Worker 2 is still running -> no drain-time synthesis checkpoint yet
+  await addFact(store, { summary: 'Found /api/internal proxy route' }, i1.id)
+  await patchIntent(store, i1.id, { status: 'done', result: 'Mapped routes' })
+  const midWaveDelta = plannerDeltaPrompt(store.state, watermark1, { activeWorkers: 1, queuedWorkers: 0, verifyingCount: 0 })
+  assert.ok(midWaveDelta)
+  assert.doesNotMatch(midWaveDelta, /## Synthesis checkpoint/)
+  assert.match(midWaveDelta, /"completed_intents": 1/)
+  assert.match(midWaveDelta, /"total_facts": 1/)
+
+  // Worker 2 finishes -> all intents settled while goal is still open -> synthesis checkpoint appears
+  const watermark2 = capturePlannerWatermark(store.state)
+  await patchIntent(store, i2.id, { status: 'done', result: 'Checked uploads' })
+  const drainedDelta = plannerDeltaPrompt(store.state, watermark2, { activeWorkers: 0, queuedWorkers: 0, verifyingCount: 0 })
+  assert.ok(drainedDelta)
+  assert.match(drainedDelta, /## Synthesis checkpoint \(all current intents settled\)/)
+  assert.match(drainedDelta, /Do not default to `prove_goal`/)
+  assert.match(drainedDelta, /"completed_intents": 2/)
+
+  // Verify Planner system prompt and prove_goal tool schema reinforce cross-intent synthesis
+  const initialPrompt = await plannerAgentPrompt(store.state)
+  assert.match(initialPrompt, /Clue synthesis & multi-wave deepening/)
+  assert.match(initialPrompt, /Do not end broad audits prematurely/)
+  const plannerRuntime = new ToolRuntime({ store, service: { config: {}, assertBudget() {} }, role: 'planner' })
+  const proveTool = plannerRuntime.definitions().find((d) => (d.name ?? d.function?.name) === 'prove_goal')
+  assert.ok(proveTool)
+  assert.match(proveTool.description ?? proveTool.function?.description, /synthesized cross-intent clues/)
+})

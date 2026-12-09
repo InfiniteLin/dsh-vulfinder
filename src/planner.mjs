@@ -239,6 +239,19 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
   const workerLimit = meta.workerLimit !== undefined ? meta.workerLimit : state.workerLimit !== undefined ? state.workerLimit : 3
   const activeWorkers = meta.activeWorkers ?? intents.filter((i) => i.status === 'running').length
   const queuedWorkers = meta.queuedWorkers ?? 0
+  const openIntents = intents.filter((i) => i.status === 'pending').length
+  const runningIntents = intents.filter((i) => i.status === 'running').length
+  const completedIntents = intents.filter((i) => i.status === 'done' || i.status === 'failed').length
+  const verifyingFindings = meta.verifyingCount ?? Object.values(state.findings).filter((f) => f.verification?.status === 'verifying').length
+  const envStatus = env.status ?? 'idle'
+  const hasOpenGoal = !state.goalMet && ((state.goals ?? []).length === 0 || (state.goals ?? []).some((goal) => goal.status === 'open'))
+  const workDrained = activeWorkers === 0
+    && queuedWorkers === 0
+    && openIntents === 0
+    && runningIntents === 0
+    && verifyingFindings === 0
+    && envStatus !== 'building'
+    && hasOpenGoal
   const delta = {
     live_status: {
       active_workers: activeWorkers,
@@ -246,10 +259,14 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       worker_limit: workerLimit,
       worker_limit_unlimited: workerLimit === null,
       available_slots: workerLimit === null ? null : Math.max(0, workerLimit - activeWorkers),
-      open_intents: intents.filter((i) => i.status === 'pending').length,
-      running_intents: intents.filter((i) => i.status === 'running').length,
-      verifying_findings: meta.verifyingCount ?? Object.values(state.findings).filter((f) => f.verification?.status === 'verifying').length,
-      environment_status: env.status ?? 'idle',
+      open_intents: openIntents,
+      running_intents: runningIntents,
+      completed_intents: completedIntents,
+      verifying_findings: verifyingFindings,
+      total_facts: Object.keys(state.facts ?? {}).length,
+      total_findings: Object.keys(state.findings ?? {}).length,
+      total_assets: Object.keys(state.assets ?? {}).length,
+      environment_status: envStatus,
     },
     ...(intentUpdates.length ? { intent_updates: intentUpdates } : {}),
     ...(newFacts.length ? { new_facts: newFacts } : {}),
@@ -259,12 +276,24 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
     ...(goalUpdates.length ? { goal_updates: goalUpdates } : {}),
   }
 
-  return [
+  const sections = [
     `## Incremental update (session round ${meta.sessionRound ?? 2})`,
     JSON.stringify(delta, null, 2),
-    '',
-    `TASK_ID: ${state.taskId}`,
-  ].join('\n')
+  ]
+  if (workDrained) {
+    sections.push(
+      '',
+      '## Synthesis checkpoint (all current intents settled)',
+      'Do not default to `prove_goal` merely because the current wave of intents finished.',
+      'Before deciding whether to finish, synthesize clues across completed intents, facts, assets, and findings (call `graph_overview` if needed and update `update_notes`):',
+      '1. Can facts or partial leads from different branches (including rejected/skipped items) be chained via `parent_ids` into higher-impact attack paths?',
+      '2. Are there newly ready live Docker endpoints or static-only hypotheses that should now be tested dynamically?',
+      '3. Are there unexplored modules, routes, parsers, or roles in scope worth a follow-up wave?',
+      'If promising hypotheses or unexplored high-value surfaces remain, dispatch concrete follow-up intents via `add_intent`. Call `prove_goal` only if the goal\'s specific narrow target is satisfied or high-value avenues are genuinely exhausted.',
+    )
+  }
+  sections.push('', `TASK_ID: ${state.taskId}`)
+  return sections.join('\n')
 }
 
 export async function plannerAgentPrompt(state) {

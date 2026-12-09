@@ -732,7 +732,7 @@ function buildHandlers(runtime) {
       },
     },
     prove_goal: {
-      description: 'Mark a goal met only when concrete evidence exists.',
+      description: 'Mark a goal met and end the task. Call only after all verifications settle AND either the specific narrow target requested by the user is proven or you have synthesized cross-intent clues across completed intents/facts/findings and genuinely exhausted high-value attack surfaces and chains. Do not call merely because the current wave of intents finished.',
       parameters: {
         type: 'object',
         properties: {
