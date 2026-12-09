@@ -181,7 +181,7 @@ dsh plugin add <path-to>/dsh-vulfinder
 
 ### 运行单元测试与集成测试
 
-插件内置 120 项测试（使用 Node.js 原生测试运行器，无需额外安装依赖）：
+插件内置 122 项测试（使用 Node.js 原生测试运行器，无需额外安装依赖）：
 
 ```bash
 npm test

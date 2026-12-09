@@ -1,4 +1,4 @@
-import { newId, nowIso, sha256 } from './util.mjs'
+import { newId, nowIso, sha256, truncate } from './util.mjs'
 import { ensureFindingReport, ensureVerificationReport, normalizeFindingReport, reportDescriptor, validateAgentReport } from './finding-reports.mjs'
 import { verificationRating } from './finding-rating.mjs'
 import { normalizeCvssEstimate } from './verify-threshold.mjs'
@@ -281,21 +281,117 @@ export async function updateEnvironment(store, patch = {}) {
   return store.state.environment
 }
 
-export async function addAsset(store, input = {}) {
+const VALID_ASSET_AUTH = new Set(['unauth', 'partial', 'auth_required', 'admin', 'unknown'])
+
+function normalizeAssetAuth(raw) {
+  if (raw == null || raw === '') return null
+  const clean = String(raw).trim().toLowerCase()
+  return VALID_ASSET_AUTH.has(clean) ? clean : 'unknown'
+}
+
+export async function addAsset(store, input = {}, intentId = null) {
   const value = String(input.value ?? input.name ?? '').trim()
   if (!value) throw new Error('asset value is required')
+  const auth = normalizeAssetAuth(input.auth)
+  const sourceFile = input.source_file != null && String(input.source_file).trim()
+    ? String(input.source_file).trim().replace(/\\/g, '/').replace(/^\.\//, '')
+    : null
+  const note = String(input.note ?? '').trim()
+  const type = String(input.type ?? (sourceFile || auth ? 'entrypoint' : 'url')).trim() || 'url'
+
   const existing = Object.values(store.state.assets).find((asset) => asset.value === value)
-  if (existing) return existing
+  if (existing) {
+    const patch = {}
+    if (auth && existing.auth !== auth && (!existing.auth || existing.auth === 'unknown')) patch.auth = auth
+    if (sourceFile && !existing.sourceFile) patch.sourceFile = sourceFile
+    if (note && !existing.note) patch.note = note
+    if (type === 'entrypoint' && existing.type !== 'entrypoint') patch.type = 'entrypoint'
+    if (Object.keys(patch).length > 0) {
+      await store.append({ type: 'asset_updated', payload: { id: existing.id, patch } })
+      return store.state.assets[existing.id]
+    }
+    return existing
+  }
   const asset = {
     id: newId('asset'),
     kind: 'asset',
-    type: String(input.type ?? 'url'),
+    type,
     value,
-    note: String(input.note ?? ''),
+    ...(auth ? { auth } : {}),
+    ...(sourceFile ? { sourceFile } : {}),
+    note,
+    ...(intentId ? { discoveredByIntentId: intentId } : {}),
     createdAt: nowIso(),
   }
   await store.append({ type: 'asset_added', payload: { asset } })
   return asset
+}
+
+export function isTrackedEntrypointAsset(asset, { includeAuthenticated = false } = {}) {
+  if (!asset || typeof asset !== 'object') return false
+  if (asset.type === 'service' && asset.note === 'Docker target environment') return false
+  if ((asset.type === 'host' || asset.type === 'ip') && !asset.auth && !asset.sourceFile) return false
+  if (!includeAuthenticated && (asset.auth === 'auth_required' || asset.auth === 'admin')) return false
+  return true
+}
+
+export function entrypointCoverage(state, { includeAuthenticated = false } = {}) {
+  const allAssets = Object.values(state.assets ?? {})
+  const intents = Object.values(state.intents ?? {}).filter((intent) => intent.status !== 'cancelled')
+  const auditedIds = new Set()
+  const inProgressIds = new Set()
+  const failedIds = new Set()
+
+  for (const intent of intents) {
+    for (const assetId of intent.assetIds ?? []) {
+      if (intent.status === 'done') auditedIds.add(assetId)
+      else if (intent.status === 'pending' || intent.status === 'running') inProgressIds.add(assetId)
+      else if (intent.status === 'failed') failedIds.add(assetId)
+    }
+  }
+
+  const tracked = []
+  const untested = []
+  let auditedCount = 0
+  let inProgressCount = 0
+  let authenticatedSkippedCount = 0
+
+  for (const asset of allAssets) {
+    if (asset.type === 'service' && asset.note === 'Docker target environment') continue
+    if ((asset.type === 'host' || asset.type === 'ip') && !asset.auth && !asset.sourceFile) continue
+    if (!includeAuthenticated && (asset.auth === 'auth_required' || asset.auth === 'admin')) {
+      authenticatedSkippedCount += 1
+      continue
+    }
+    const summary = {
+      id: asset.id,
+      type: asset.type,
+      value: asset.value,
+      auth: asset.auth ?? null,
+      source_file: asset.sourceFile ?? null,
+      note: asset.note || null,
+    }
+    tracked.push(summary)
+    if (auditedIds.has(asset.id)) {
+      auditedCount += 1
+    } else if (inProgressIds.has(asset.id)) {
+      inProgressCount += 1
+    } else {
+      untested.push({
+        ...summary,
+        ...(failedIds.has(asset.id) ? { last_attempt: 'failed' } : {}),
+      })
+    }
+  }
+
+  return {
+    tracked_total: tracked.length,
+    audited: auditedCount,
+    in_progress: inProgressCount,
+    untested_count: untested.length,
+    authenticated_deprioritized: authenticatedSkippedCount,
+    untested,
+  }
 }
 
 export async function addEvidence(store, evidence) {
@@ -345,6 +441,20 @@ export function frontier(state) {
     .sort((left, right) => (right.priority ?? 5) - (left.priority ?? 5) || left.createdAt.localeCompare(right.createdAt))
 }
 
+export function compactFactForPlanner(fact, detailCap = 500) {
+  const detail = String(fact.detail ?? '').trim()
+  const truncated = detail.length > detailCap
+  return {
+    id: fact.id,
+    summary: fact.summary,
+    ...(detail ? { detail: truncate(detail, detailCap) } : {}),
+    ...(truncated ? { detail_truncated: true } : {}),
+    confidence: fact.confidence,
+    evidence_ids: fact.evidenceIds,
+    intent_id: fact.intentId,
+  }
+}
+
 export function graphOverview(state) {
   const intents = Object.values(state.intents)
   const facts = Object.values(state.facts)
@@ -353,6 +463,7 @@ export function graphOverview(state) {
     .filter((intent) => ['done', 'failed'].includes(intent.status))
     .sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? ''))
     .slice(0, 10)
+  const coverage = entrypointCoverage(state)
   return {
     task_id: state.taskId,
     goal: state.goal,
@@ -372,6 +483,15 @@ export function graphOverview(state) {
       findings: Object.keys(state.findings).length,
       assets: Object.keys(state.assets).length,
       evidence: Object.keys(state.evidence).length,
+      tracked_entrypoints: coverage.tracked_total,
+      untested_entrypoints: coverage.untested_count,
+    },
+    entrypoint_coverage: {
+      tracked_total: coverage.tracked_total,
+      audited: coverage.audited,
+      in_progress: coverage.in_progress,
+      untested_count: coverage.untested_count,
+      untested: coverage.untested.slice(0, 20),
     },
     findings: Object.values(state.findings).map((finding) => ({
       id: finding.id,
@@ -386,13 +506,7 @@ export function graphOverview(state) {
       intent_id: finding.intentId,
       report: reportDescriptor(finding),
     })),
-    facts: facts.filter((fact, index) => index >= facts.length - 30 || referencedFacts.has(fact.id)).map((fact) => ({
-      id: fact.id,
-      summary: fact.summary,
-      confidence: fact.confidence,
-      evidence_ids: fact.evidenceIds,
-      intent_id: fact.intentId,
-    })),
+    facts: facts.filter((fact, index) => index >= facts.length - 30 || referencedFacts.has(fact.id)).map((fact) => compactFactForPlanner(fact)),
     evidence: Object.values(state.evidence).slice(-30).map((item) => ({
       id: item.id,
       summary: item.summary,
@@ -409,12 +523,15 @@ export function graphOverview(state) {
 }
 
 function compactIntent(intent) {
+  const filesRead = intent.filesRead ?? []
   return {
     id: intent.id,
     summary: intent.summary,
     status: intent.status,
     priority: intent.priority,
+    ...(intent.assetIds?.length ? { asset_ids: intent.assetIds } : {}),
     attempts: intent.attempts ?? 0,
+    ...(filesRead.length ? { files_read_count: intent.filesReadCount ?? filesRead.length, files_read: filesRead.slice(0, 12) } : {}),
     result: intent.result ?? null,
   }
 }

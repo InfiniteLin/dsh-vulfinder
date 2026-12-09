@@ -1,4 +1,4 @@
-import { graphOverview, frontier } from './graph.mjs'
+import { compactFactForPlanner, entrypointCoverage, graphOverview, frontier } from './graph.mjs'
 import { loadPrompt } from './prompts.mjs'
 import { isAbortError, throwIfAborted, truncate } from './util.mjs'
 import { ToolRuntime } from './tools/runtime.mjs'
@@ -181,23 +181,22 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       if (!prev) return true
       return prev.status !== intent.status || prev.result !== (intent.result ?? null) || prev.attempts !== (intent.attempts ?? 0)
     })
-    .map((intent) => ({
-      id: intent.id,
-      summary: intent.summary,
-      status: intent.status,
-      attempts: intent.attempts ?? 0,
-      result: intent.result ?? null,
-    }))
+    .map((intent) => {
+      const filesRead = intent.filesRead ?? []
+      return {
+        id: intent.id,
+        summary: intent.summary,
+        status: intent.status,
+        ...(intent.assetIds?.length ? { asset_ids: intent.assetIds } : {}),
+        attempts: intent.attempts ?? 0,
+        ...(filesRead.length ? { files_read_count: intent.filesReadCount ?? filesRead.length, files_read: filesRead.slice(0, 10) } : {}),
+        result: intent.result ?? null,
+      }
+    })
 
   const newFacts = Object.values(state.facts)
     .filter((fact) => !watermark?.factIds?.has(fact.id))
-    .map((fact) => ({
-      id: fact.id,
-      summary: fact.summary,
-      confidence: fact.confidence,
-      evidence_ids: fact.evidenceIds,
-      intent_id: fact.intentId,
-    }))
+    .map((fact) => compactFactForPlanner(fact, 500))
 
   const findingUpdates = Object.values(state.findings)
     .filter((finding) => {
@@ -252,6 +251,7 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
     && verifyingFindings === 0
     && envStatus !== 'building'
     && hasOpenGoal
+  const coverage = entrypointCoverage(state)
   const delta = {
     live_status: {
       active_workers: activeWorkers,
@@ -266,6 +266,8 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       total_facts: Object.keys(state.facts ?? {}).length,
       total_findings: Object.keys(state.findings ?? {}).length,
       total_assets: Object.keys(state.assets ?? {}).length,
+      tracked_entrypoints: coverage.tracked_total,
+      untested_entrypoints: coverage.untested_count,
       environment_status: envStatus,
     },
     ...(intentUpdates.length ? { intent_updates: intentUpdates } : {}),
@@ -290,6 +292,13 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       '2. Are there newly ready live Docker endpoints or static-only hypotheses that should now be tested dynamically?',
       '3. Are there unexplored modules, routes, parsers, or roles in scope worth a follow-up wave?',
       'If promising hypotheses or unexplored high-value surfaces remain, dispatch concrete follow-up intents via `add_intent`. Call `prove_goal` only if the goal\'s specific narrow target is satisfied or high-value avenues are genuinely exhausted.',
+      ...(coverage.untested_count > 0
+        ? [
+            '',
+            `Untested registered external/unauthenticated entrypoints (${coverage.untested_count} remaining — bind their ids in \`asset_ids\` when dispatching follow-up intents, or inspect via \`list_untested_assets\` / \`node_detail\`):`,
+            JSON.stringify(coverage.untested.slice(0, 15), null, 2),
+          ]
+        : []),
     )
   }
   sections.push('', `TASK_ID: ${state.taskId}`)

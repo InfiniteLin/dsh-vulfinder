@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { REQUIRED_REPORT_SECTIONS, reportPath } from '../src/finding-reports.mjs'
-import { addAsset, addFact, addFinding, addIntent, patchIntent, updatePlannerNotes } from '../src/graph.mjs'
-import { plannerContext } from '../src/planner.mjs'
+import { addAsset, addFact, addFinding, addGoal, addIntent, patchIntent, updatePlannerNotes } from '../src/graph.mjs'
+import { capturePlannerWatermark, plannerContext, plannerDeltaPrompt } from '../src/planner.mjs'
 import { loadPrompt } from '../src/prompts.mjs'
 import { TaskStore } from '../src/store.mjs'
 import { ToolRuntime } from '../src/tools/runtime.mjs'
@@ -300,6 +300,8 @@ test('Planner context deduplicates notes/summary and role prompts omit redundant
   const plannerPrompt = await loadPrompt('planner')
   assert.match(plannerPrompt, /Pre-Auth \/ Entry-Point-First/i)
   assert.match(plannerPrompt, /Map the unauthenticated attack surface first/i)
+  assert.match(plannerPrompt, /Opening read-only architecture reconnaissance/i)
+  assert.match(plannerPrompt, /Hard hands-off boundary once exploration starts/i)
 
   const workerPrompt = await loadPrompt('worker')
   assert.match(workerPrompt, /zero-credential external attacker/i)
@@ -307,4 +309,160 @@ test('Planner context deduplicates notes/summary and role prompts omit redundant
   const verifierPrompt = await loadPrompt('verifier')
   assert.match(verifierPrompt, /Scrutinize exploit prerequisites strictly/i)
   assert.match(verifierPrompt, /assessment/)
+})
+
+test('Planner detail tools (node_detail, list_facts, list_untested_assets), Worker files_read tracking, and prove_goal external entrypoint guard', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-entrypoint-coverage-'))
+  const repoDir = path.join(dir, 'repo')
+  await mkdir(path.join(repoDir, 'app', 'routers'), { recursive: true })
+  await mkdir(path.join(repoDir, 'app', 'utils'), { recursive: true })
+  await writeFile(path.join(repoDir, 'app', 'main.py'), 'from routers import public_upload, webhook\n')
+  await writeFile(path.join(repoDir, 'app', 'routers', 'public_upload.py'), 'def upload(): pass\n')
+  await writeFile(path.join(repoDir, 'app', 'routers', 'webhook.py'), 'def hook(): pass\n')
+  await writeFile(path.join(repoDir, 'app', 'utils', 'strings.py'), 'def slugify(): pass\n')
+
+  const store = await TaskStore.create(path.join(dir, 'store'), {
+    taskId: newId('task'),
+    goal: 'Audit all external unauthenticated entrypoints thoroughly',
+    taskDir: repoDir,
+    scope: ['127.0.0.1'],
+  })
+  const goal = await addGoal(store, 'Complete unauthenticated security audit')
+  t.after(async () => {
+    await store.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  })
+
+  const service = { config: {}, assertBudget() {} }
+  const planner = new ToolRuntime({ store, service, role: 'planner' })
+
+  // 1. Planner can perform opening read-only architecture reconnaissance on task_dir
+  const rootListing = await planner.execute('list_task_dir', { path: 'app' })
+  assert.ok(rootListing.entries.some((e) => e.name === 'main.py'))
+  const mainRead = await planner.execute('read_task_file', { path: 'app/main.py' })
+  assert.match(mainRead.content, /public_upload/)
+
+  // 2. Recon Worker maps entrypoints, reads files, records long fact detail & registers external vs admin assets
+  const { intent: reconIntent } = await addIntent(store, { summary: 'Map public & webhook entrypoints' }, 'planner')
+  await patchIntent(store, reconIntent.id, { status: 'running' })
+  const watermark = capturePlannerWatermark(store.state)
+
+  const reconWorker = new ToolRuntime({ store, service, role: 'worker', intentId: reconIntent.id })
+  await reconWorker.execute('read_task_file', { path: 'app/main.py' })
+  await reconWorker.execute('read_task_file', { path: 'app/routers/public_upload.py' })
+  const ev = await reconWorker.execute('record_evidence', {
+    summary: 'Route table snapshot',
+    content: { routes: ['POST /api/public/upload', 'POST /api/webhook/github', 'POST /api/admin/reindex'] },
+  })
+  const longDetail = `FULL_ROUTE_TABLE_HEADER\n${'route-entry-line\n'.repeat(60)}TAIL_MARKER_999`
+  const routeFact = await reconWorker.execute('add_fact', {
+    summary: 'Discovered 2 unauthenticated entrypoints and 1 admin route',
+    detail: longDetail,
+    confidence: 'observed',
+    evidence_ids: [ev.id],
+  })
+
+  const uploadAsset = await reconWorker.execute('add_asset', {
+    type: 'entrypoint',
+    value: 'POST /api/public/upload',
+    auth: 'unauth',
+    source_file: 'app/routers/public_upload.py',
+    note: 'Multipart upload without session middleware',
+  })
+  const webhookAsset = await reconWorker.execute('add_asset', {
+    type: 'entrypoint',
+    value: 'POST /api/webhook/github',
+    auth: 'partial',
+    source_file: 'app/routers/webhook.py',
+    note: 'Optional HMAC signature header',
+  })
+  // Admin-only endpoint and Builder target service must NOT block prove_goal
+  await reconWorker.execute('add_asset', {
+    type: 'entrypoint',
+    value: 'POST /api/admin/reindex',
+    auth: 'admin',
+    source_file: 'app/routers/admin.py',
+  })
+  await addAsset(store, { type: 'service', value: 'http://127.0.0.1:18080', note: 'Docker target environment' })
+  await reconWorker.execute('finish', { status: 'done', summary: 'Mapped external entrypoints' })
+
+  // 3. Delta prompt surfaces truncated fact detail preview, Worker files_read, and untested entrypoint alert
+  const delta = plannerDeltaPrompt(store.state, watermark, { activeWorkers: 0, queuedWorkers: 0, verifyingCount: 0 })
+  assert.match(delta, /FULL_ROUTE_TABLE_HEADER/, 'Planner delta must surface fact.detail preview')
+  assert.match(delta, /"detail_truncated": true/)
+  assert.match(delta, /app\/routers\/public_upload\.py/, 'Planner delta must surface Worker files_read')
+  assert.match(delta, /"untested_entrypoints": 2/)
+  assert.match(delta, /Untested registered external\/unauthenticated entrypoints \(2 remaining/)
+
+  // 4. Planner inspects full un-truncated fact detail, evidence payload, and Worker trace via node_detail & list_facts
+  const factDetail = await planner.execute('node_detail', { id: routeFact.id })
+  assert.equal(factDetail.node.kind, 'fact')
+  assert.match(factDetail.node.detail, /TAIL_MARKER_999/, 'node_detail must return full un-truncated fact detail')
+
+  const evDetail = await planner.execute('node_detail', { id: ev.id })
+  assert.equal(evDetail.node.kind, 'evidence')
+  assert.match(evDetail.node.payload, /\/api\/webhook\/github/)
+
+  const intentDetail = await planner.execute('node_detail', { id: reconIntent.id })
+  assert.equal(intentDetail.node.kind, 'intent')
+  assert.deepEqual(intentDetail.node.files_read, ['app/main.py', 'app/routers/public_upload.py'])
+  assert.ok(intentDetail.node.trace.some((step) => step.tool === 'read_task_file'))
+
+  const searchedFacts = await planner.execute('list_facts', { q: 'TAIL_MARKER_999' })
+  assert.equal(searchedFacts.total, 1)
+  assert.equal(searchedFacts.facts[0].id, routeFact.id)
+
+  const untestedBefore = await planner.execute('list_untested_assets', {})
+  assert.equal(untestedBefore.tracked_total, 2, 'only external/unauth/partial entrypoints count toward default denominator')
+  assert.equal(untestedBefore.untested_count, 2)
+  assert.equal(untestedBefore.authenticated_deprioritized, 1)
+
+  // 5. Premature prove_goal is blocked while external/unauthenticated entrypoints remain untested
+  const blockedProve = await planner.execute('prove_goal', {
+    goal_id: goal.id,
+    evidence_id: ev.id,
+    reason: 'Try finishing early before auditing registered public/webhook entrypoints',
+  })
+  assert.match(blockedProve.error ?? '', /2 registered external\/unauthenticated entrypoint\(s\) have not been covered/)
+  assert.equal(store.state.goalMet, false)
+
+  // 6. Audit uploadAsset via asset_ids -> 1 untested remains; confirm_untested=true or auditing webhookAsset allows completion
+  const { intent: auditUpload } = await addIntent(store, {
+    summary: 'Deep-audit POST /api/public/upload for arbitrary file write -> RCE',
+    asset_ids: [uploadAsset.id],
+    parent_ids: [routeFact.id],
+    priority: 10,
+  }, 'planner')
+  await patchIntent(store, auditUpload.id, { status: 'done', result: 'Audited public_upload.py thoroughly' })
+
+  const untestedMid = await planner.execute('list_untested_assets', {})
+  assert.equal(untestedMid.audited, 1)
+  assert.equal(untestedMid.untested_count, 1)
+  assert.equal(untestedMid.untested[0].id, webhookAsset.id)
+
+  const { intent: auditWebhook } = await addIntent(store, {
+    summary: 'Deep-audit POST /api/webhook/github signature check & payload deserialization',
+    asset_ids: [webhookAsset.id],
+    parent_ids: [routeFact.id],
+    priority: 9,
+  }, 'planner')
+  await patchIntent(store, auditWebhook.id, { status: 'done', result: 'Audited webhook.py thoroughly' })
+
+  // Verify event replay preserves filesRead and asset metadata without touching internal utils/strings.py
+  await store.close()
+  const reopened = await new TaskStore(path.join(dir, 'store'), store.taskId).open()
+  t.after(async () => { await reopened.close() })
+  assert.deepEqual(reopened.state.intents[reconIntent.id].filesRead, ['app/main.py', 'app/routers/public_upload.py'])
+  assert.equal(reopened.state.assets[uploadAsset.id].auth, 'unauth')
+  assert.equal(reopened.state.assets[uploadAsset.id].sourceFile, 'app/routers/public_upload.py')
+
+  const plannerReopened = new ToolRuntime({ store: reopened, service, role: 'planner' })
+  const proven = await plannerReopened.execute('prove_goal', {
+    goal_id: goal.id,
+    evidence_id: ev.id,
+    reason: 'All external/unauthenticated entrypoints traced end-to-end; internal utils not required.',
+  })
+  assert.equal(proven.error, undefined)
+  assert.equal(proven.status, 'met')
+  assert.equal(reopened.state.goalMet, true)
 })

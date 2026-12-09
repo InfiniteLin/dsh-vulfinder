@@ -183,6 +183,11 @@ export function applyEvent(state, event) {
     case 'asset_added':
       state.assets[payload.asset.id] = payload.asset
       break
+    case 'asset_updated': {
+      const asset = state.assets[payload.id]
+      if (asset) Object.assign(asset, payload.patch, { updatedAt: event.at })
+      break
+    }
     case 'evidence_added':
       state.evidence[payload.evidence.id] = payload.evidence
       break
@@ -223,6 +228,28 @@ export function applyEvent(state, event) {
       } else if (payload.role === 'worker' && payload.intentId) {
         const byIntent = (state.stats.workerToolCalls ??= {})
         byIntent[payload.intentId] = (byIntent[payload.intentId] ?? 0) + 1
+        const intent = state.intents[payload.intentId]
+        if (intent) {
+          if (payload.ok && payload.name === 'read_task_file' && payload.argsSummary && typeof payload.argsSummary === 'object' && payload.argsSummary.path) {
+            const cleanPath = String(payload.argsSummary.path).trim().replace(/\\/g, '/').replace(/^\.\//, '')
+            if (cleanPath) {
+              const list = (intent.filesRead ??= [])
+              if (!list.includes(cleanPath)) {
+                intent.filesReadCount = (intent.filesReadCount ?? list.length) + 1
+                if (list.length < 100) list.push(cleanPath)
+              }
+            }
+          }
+          const trace = (intent.trace ??= [])
+          trace.push({
+            at: event.at,
+            tool: payload.name,
+            ok: Boolean(payload.ok),
+            args: payload.argsSummary ?? null,
+            ...(payload.error ? { error: payload.error } : {}),
+          })
+          if (trace.length > 30) trace.splice(0, trace.length - 30)
+        }
       }
       break
     case 'model_used':
