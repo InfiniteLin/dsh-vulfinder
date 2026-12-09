@@ -5,6 +5,8 @@ import path from 'node:path'
 import test from 'node:test'
 import { FakeModelGateway } from '../src/model.mjs'
 import { apply, registerVulfinderTools } from '../src/plugin.mjs'
+import { TaskStore } from '../src/store.mjs'
+import { resolveService } from '../src/registry.mjs'
 
 const EXPECTED = [
   'vulfinder_start',
@@ -106,4 +108,40 @@ test('apply mounts through ctx.inject and exposes a disposer', async (t) => {
   disposed = true
   await dispose()
   assert.equal(disposed, true)
+})
+
+test('plugin injects the live Harness default selection independently of Main and Planner routes', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-plugin-models-'))
+  const store = await TaskStore.create(dir, {
+    taskId: 'task-plugin-model-selection', goal: 'Resolve defaults from host service',
+    roleModels: { planner: 'anthropic/claude-planner' },
+  })
+  await store.patchTask({ status: 'paused_error' })
+  await store.close()
+  const definitions = new Map()
+  let selection = { provider: 'deepseek', model: 'host-default', reasoningEffort: 'high' }
+  let mainRoute = { provider: 'anthropic', model: 'main-override' }
+  const main = { id: 'main', options: { provider: 'anthropic', model: 'old-main-route' },
+    session: { requestHeader: () => ({ config: mainRoute }) } }
+  const services = {
+    tools: { register(definition) { definitions.set(definition.name, definition); return () => {} } },
+    subagents: { startActivation() { throw new Error('No model requests in this test') } },
+    agentDefaultModel: { currentSelection: () => selection },
+  }
+  const dispose = await apply({ inject(names, callback) {
+    const name = names[0]
+    if (services[name]) callback({ [name]: services[name] })
+  } }, { dir })
+  t.after(async () => { await dispose(); await rm(dir, { recursive: true, force: true }) })
+  await definitions.get('vulfinder_status').execute({ task_id: store.taskId }, { agent: main })
+  const service = resolveService(store.taskId)
+  assert.deepEqual(service.runtime.resolveModelOptions(service.modelForRole('worker')), selection)
+  assert.deepEqual(service.runtime.resolveModelOptions(service.modelForRole('planner')), { provider: 'anthropic', model: 'claude-planner' })
+  selection = { provider: 'deepseek', model: 'new-default' }
+  assert.equal(service.runtime.resolveModelOptions(null).model, 'new-default')
+  selection = null
+  mainRoute = { provider: 'main-provider', model: 'current-main-route' }
+  const fallback = service.runtime.resolveModelOptions(null)
+  assert.equal(fallback.provider, 'main-provider')
+  assert.equal(fallback.model, 'current-main-route', 'older-host fallback uses Main request header, never a child Planner')
 })

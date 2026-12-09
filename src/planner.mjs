@@ -214,6 +214,7 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       title: finding.title,
       severity: finding.severity,
       rating: finding.rating ?? null,
+      estimate: finding.estimate ?? null,
       status: finding.status,
       verification: finding.verification ?? { status: 'unverified' },
       evidence_ids: finding.evidenceIds,
@@ -294,12 +295,16 @@ export function plannerContext(state) {
     last_planner_summary: _lastSummary,
     ...graphSnapshot
   } = graphOverview(state)
+  const reopenedGoal = (state.goals ?? []).some((goal) => goal.status === 'open' && goal.reopenedAt)
   return [
     '## Mission',
     `Goal: ${state.goal}`,
     `Task directory (read-only): ${state.taskDir ?? '(none supplied)'}`,
     `Authorized scope: ${JSON.stringify(state.scope ?? [])}`,
     `Constraints: ${JSON.stringify(state.constraints ?? [])}`,
+    ...(reopenedGoal
+      ? ['Reopened task: the user reopened this task after a previous completion to continue investigating. Follow the latest user hints (if any) or explore deeper/unexplored surfaces instead of immediately re-proving the goal solely with prior evidence.']
+      : []),
     ...(notesBlock.length ? ['', '## Working memory', ...notesBlock] : []),
     '',
     '## Current graph snapshot',

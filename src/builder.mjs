@@ -13,7 +13,7 @@ export function builderContext(state, request = {}, storeDir = null) {
   return [
     '## Environment build assignment',
     `Target subdirectory in task_dir: ${request.targetPath ?? state.environment?.targetSubdir ?? '.'}`,
-    `Planner instructions: ${request.instructions || state.environment?.instructions || '(inspect task_dir and build/run the target in Docker)'}`,
+    `Planner instructions: ${request.instructions || state.environment?.instructions || '(inspect task_dir, prefer an official version-matched Docker image if available, otherwise build and run the target in Docker)'}`,
     `Writable staging & build directory: ${envDir}`,
     `Assigned Docker Compose project name: ${composeProject}`,
     `Assigned Docker container/network label: ${label}`,

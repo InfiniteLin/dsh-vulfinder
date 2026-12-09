@@ -14,7 +14,7 @@ const exclusions: Record<string, string> = {
 };
 
 export function FindingRating({ finding }: { finding: Finding }) {
-  const { rating, severity } = finding;
+  const { rating, severity, estimate, verification } = finding;
   if (rating && "score" in rating) {
     return (
       <span className={`vf-severity sev-${severity}`} title={rating.vector}>
@@ -24,6 +24,20 @@ export function FindingRating({ finding }: { finding: Finding }) {
   }
   if (rating && "exclusion" in rating) {
     return <span className="vf-severity sev-neutral">不计 · {exclusions[rating.exclusion] ?? "已排除"}</span>;
+  }
+  if (verification?.status === "skipped") {
+    return (
+      <span className="vf-severity sev-neutral" title={estimate?.vector ?? verification.notes ?? undefined}>
+        {estimate ? `预估 ${estimate.score.toFixed(1)} · 未复核` : "低价值 · 未复核"}
+      </span>
+    );
+  }
+  if (estimate) {
+    return (
+      <span className="vf-severity sev-neutral" title={estimate.vector}>
+        未评级 · 预估 {estimate.score.toFixed(1)}
+      </span>
+    );
   }
   const legacyTier = tiers[severity ?? ""];
   return <span className="vf-severity sev-neutral">{legacyTier ? `旧评级 · ${legacyTier}` : "未评级"}</span>;

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { atomicWriteJson } from './util.mjs'
 import { normalizeWorkerLimit } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
+import { normalizeVerifyMinScore } from './verify-threshold.mjs'
 
 const managers = new Map()
 const key = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
@@ -38,6 +39,7 @@ export class StorageSettings {
       storageRoots: unique([storageDir, this.defaultDir, ...history]),
       defaultWorkerLimit: normalizeWorkerLimit(config.defaultWorkerLimit),
       defaultRoleModels: normalizeRoleModels(config.defaultRoleModels),
+      defaultVerifyMinScore: normalizeVerifyMinScore(config.defaultVerifyMinScore),
     }
   }
 
@@ -67,6 +69,7 @@ export class StorageSettings {
         storageRoots: unique([...previous.storageRoots, storageDir]),
         defaultWorkerLimit: previous.defaultWorkerLimit,
         defaultRoleModels: previous.defaultRoleModels,
+        defaultVerifyMinScore: previous.defaultVerifyMinScore,
       })
       return this.get()
     })
@@ -94,6 +97,7 @@ export class StorageSettings {
         version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
         defaultWorkerLimit: limit,
         defaultRoleModels: previous.defaultRoleModels,
+        defaultVerifyMinScore: previous.defaultVerifyMinScore,
       })
       return this.get()
     })
@@ -109,6 +113,23 @@ export class StorageSettings {
         version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
         defaultWorkerLimit: previous.defaultWorkerLimit,
         defaultRoleModels: roleModels,
+        defaultVerifyMinScore: previous.defaultVerifyMinScore,
+      })
+      return this.get()
+    })
+    this.writes = operation.catch(() => {})
+    return operation
+  }
+
+  saveDefaultVerifyMinScore(input) {
+    const score = normalizeVerifyMinScore(input)
+    const operation = this.writes.then(async () => {
+      const previous = await this.get()
+      await atomicWriteJson(this.file, {
+        version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
+        defaultWorkerLimit: previous.defaultWorkerLimit,
+        defaultRoleModels: previous.defaultRoleModels,
+        defaultVerifyMinScore: score,
       })
       return this.get()
     })

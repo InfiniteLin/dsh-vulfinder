@@ -153,11 +153,44 @@ test('partial cleanup failure is reported and can be retried after task status b
   assert.equal(first.status, 500)
   assert.match((await first.json()).error, /未全部完成/)
   assert.equal(store.state.status, 'cancelled')
+  assert.equal(store.state.terminationStatus, 'failed')
+  assert.match(store.state.terminationError, /fixture teardown failed/)
   fail = false
   const second = await post(base, store.taskId)
   assert.equal(second.status, 200)
   assert.equal((await second.json()).status, 'cancelled')
   assert.equal(store.state.intents[intent.id].status, 'cancelled')
+  assert.equal(store.state.terminationStatus, 'complete')
+})
+
+test('paused persistent Planner close must not block teardown or Main interruption', { timeout: 5000 }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-stop-deadlock-'))
+  const store = await TaskStore.create(root, { taskId: 'task-stop-deadlock', goal: 'Stop paused Planner' })
+  await store.patchTask({ status: 'paused_error' })
+  const mainStopped = deferred(), disposed = deferred()
+  let mainCancelled = 0
+  const runtime = { async run() {}, async disposeAll() { await mainStopped.promise; disposed.resolve() } }
+  const mainAgent = { cancel() { mainCancelled++; mainStopped.resolve() }, async whenIdle() {} }
+  const service = new VulfinderService({ store, runtime, mainAgent })
+  // No task abort signal remains after a pause. close() needs host disposal.
+  service.plannerSession = { handle: { async close() { await disposed.promise } } }
+  t.after(async () => { mainStopped.resolve(); disposed.resolve(); await service.close(); await rm(root, { recursive: true, force: true }) })
+  await service.terminate()
+  assert.equal(mainCancelled, 1)
+  assert.equal(store.state.terminationStatus, 'complete')
+})
+
+test('session interruption includes an activation that registers after Stop', async () => {
+  const startup = deferred()
+  let entered = false, cancelled = 0
+  const registry = new Map([['late-session', { cancel() { cancelled++ }, async whenIdle() {} }]])
+  const runtime = new DshSubagentRuntime({ parent: {}, agents: registry, subagents: { startActivation() { entered = true; return startup.promise } } })
+  const running = runtime.run({ role: 'worker', prompt: 'test' })
+  await until(() => entered)
+  const stop = runtime.terminateSessions()
+  startup.resolve({ childId: 'late-session', result: Promise.resolve({ text: 'done' }), async dispose() {} })
+  await Promise.all([running, stop])
+  assert.equal(cancelled, 1)
 })
 
 test('cancel endpoint validates writes and refuses ownership in another process', async t => {

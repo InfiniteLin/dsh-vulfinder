@@ -39,18 +39,63 @@ export function isDockerBinary(bin) {
   return base === 'docker' || base === 'docker.exe'
 }
 
+function isPosixShellBinary(bin) {
+  const base = path.basename(String(bin ?? '').trim()).toLowerCase()
+  return base === 'bash' || base === 'bash.exe' || base === 'sh' || base === 'sh.exe'
+}
+
+function buildPosixDockerWrapper({ taskId, ownerId = null }) {
+  const taskLbl = taskDockerLabel(taskId)
+  const ownerPart = ownerId ? ` --label "${ownerDockerLabel(ownerId)}"` : ''
+  const containerExtra = `--label "${taskLbl}"${ownerPart}${ownerId ? ' --label "vulfinder.ephemeral=true"' : ''}`
+  const resourceExtra = `--label "${taskLbl}"${ownerPart}`
+  return [
+    'docker() {',
+    '  if [ "$1" = "run" ] || [ "$1" = "create" ]; then',
+    '    _vf_sub="$1"; shift',
+    `    command docker "$_vf_sub" ${containerExtra} "$@"`,
+    '  elif [ "$1" = "container" ] && { [ "$2" = "run" ] || [ "$2" = "create" ]; }; then',
+    '    _vf_sub="$2"; shift 2',
+    `    command docker container "$_vf_sub" ${containerExtra} "$@"`,
+    '  elif { [ "$1" = "network" ] || [ "$1" = "volume" ]; } && [ "$2" = "create" ]; then',
+    '    _vf_obj="$1"; shift 2',
+    `    command docker "$_vf_obj" create ${resourceExtra} "$@"`,
+    '  else',
+    '    command docker "$@"',
+    '  fi',
+    '}',
+  ].join('\n')
+}
+
 /**
  * Transparently inject `vulfinder.task` (and optional `vulfinder.owner` +
  * `vulfinder.ephemeral=true`) labels into `docker run/create` and
- * `docker network/volume create` commands so no subagent can ever leak
- * untracked containers, networks, or volumes on the host.
+ * `docker network/volume create` commands (including POSIX `bash`/`sh -c|-lc`
+ * scripts) so subagents do not leak untracked containers, networks, or volumes.
  */
 export function injectDockerLabels(argv, { taskId, ownerId = null } = {}) {
-  if (!Array.isArray(argv) || argv.length === 0 || !isDockerBinary(argv[0])) {
+  if (!Array.isArray(argv) || argv.length === 0) {
     return { argv, touchedDocker: false }
   }
   const cleanTaskId = String(taskId ?? '').trim()
   const cleanOwnerId = ownerId ? String(ownerId).trim() : null
+
+  if (isPosixShellBinary(argv[0])) {
+    const flagIdx = argv.findIndex((token, i) => i > 0 && /^-[a-zA-Z]*c$/.test(String(token ?? '')))
+    const scriptIdx = flagIdx > 0 ? flagIdx + 1 : -1
+    if (scriptIdx > 0 && scriptIdx < argv.length && /\bdocker\b/.test(String(argv[scriptIdx] ?? ''))) {
+      if (!cleanTaskId) return { argv: [...argv], touchedDocker: true }
+      const wrapped = `${buildPosixDockerWrapper({ taskId: cleanTaskId, ownerId: cleanOwnerId })}\n${argv[scriptIdx]}`
+      const nextArgv = [...argv]
+      nextArgv[scriptIdx] = wrapped
+      return { argv: nextArgv, touchedDocker: true }
+    }
+    return { argv, touchedDocker: false }
+  }
+
+  if (!isDockerBinary(argv[0])) {
+    return { argv, touchedDocker: false }
+  }
   if (!cleanTaskId) return { argv: [...argv], touchedDocker: true }
 
   let idx = 1
@@ -224,10 +269,91 @@ export async function ensureDockerReady({
   }
 }
 
-export async function listTaskContainers({ taskId, composeProject, runCmd, signal = null }) {
+export async function listTaskNetworks({ taskId, composeProject, runCmd, signal = null }) {
   const filters = [
     composeProject ? `label=com.docker.compose.project=${composeProject}` : null,
     taskId ? `label=${taskDockerLabel(taskId)}` : null,
+  ].filter(Boolean)
+  const byId = new Map()
+  for (const filter of filters) {
+    let res
+    try {
+      res = await runCmd({
+        argv: ['docker', 'network', 'ls', '--no-trunc', '--filter', filter, '--format', '{{json .}}'],
+        timeoutMs: 10_000,
+        signal,
+      })
+    } catch {
+      continue
+    }
+    if (res.code !== 0 || !res.stdout) continue
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      let row
+      try { row = JSON.parse(trimmed) } catch { continue }
+      const id = String(row.ID ?? row.Id ?? '').trim()
+      const name = String(row.Name ?? '').trim()
+      if (!id || !name || byId.has(id)) continue
+      byId.set(id, { id, name })
+    }
+  }
+  return [...byId.values()]
+}
+
+export async function captureDockerBaseline({ runCmd, signal = null }) {
+  const containers = new Set()
+  const networks = new Set()
+  try {
+    const cRes = await runCmd({
+      argv: ['docker', 'ps', '-a', '--no-trunc', '--format', '{{json .}}'],
+      cwd: os.tmpdir(),
+      timeoutMs: 10_000,
+      signal,
+    })
+    if (cRes.code === 0 && cRes.stdout) {
+      for (const line of cRes.stdout.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          const row = JSON.parse(trimmed)
+          const id = String(row.ID ?? row.Id ?? '').trim()
+          if (id) containers.add(id)
+        } catch { /* ignore non-JSON */ }
+      }
+    }
+  } catch { /* Docker may not be running yet */ }
+  try {
+    const nRes = await runCmd({
+      argv: ['docker', 'network', 'ls', '--no-trunc', '--format', '{{json .}}'],
+      cwd: os.tmpdir(),
+      timeoutMs: 10_000,
+      signal,
+    })
+    if (nRes.code === 0 && nRes.stdout) {
+      for (const line of nRes.stdout.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          const row = JSON.parse(trimmed)
+          const id = String(row.ID ?? row.Id ?? '').trim()
+          if (id) networks.add(id)
+        } catch { /* ignore non-JSON */ }
+      }
+    }
+  } catch { /* Docker may not be running yet */ }
+  return { containers: [...containers], networks: [...networks] }
+}
+
+export async function listTaskContainers({ taskId, composeProject, runCmd, signal = null }) {
+  const taskNetworks = await listTaskNetworks({ taskId, composeProject, runCmd, signal })
+  const networkNames = new Set(taskNetworks.map((n) => n.name))
+  if (composeProject) networkNames.add(`${composeProject}_default`)
+
+  const filters = [
+    composeProject ? `label=com.docker.compose.project=${composeProject}` : null,
+    taskId ? `label=${taskDockerLabel(taskId)}` : null,
+    ...[...networkNames].map((net) => `network=${net}`),
   ].filter(Boolean)
   const byId = new Map()
   for (const filter of filters) {
@@ -391,8 +517,143 @@ export async function cleanupOwnerContainers({ taskId, ownerId, runCmd, logger =
   return { removedContainers, removedNetworks }
 }
 
-export async function teardownDockerEnvironment({ taskId, composeProject, envDir = null, runCmd, logger = null }) {
+function toPosixMountVariant(winOrPosixPath) {
+  const clean = String(winOrPosixPath ?? '').trim()
+  if (!clean) return null
+  const match = /^([A-Za-z]):[\\/](.*)$/.exec(clean)
+  if (!match) return clean.replace(/\\/g, '/')
+  return `/mnt/${match[1].toLowerCase()}/${match[2].replace(/\\/g, '/')}`
+}
+
+async function findPostBaselineLeaks({
+  taskId,
+  composeProject,
+  baseline,
+  storeDir = null,
+  taskDir = null,
+  knownImages = [],
+  otherTaskIds = new Set(),
+  otherComposeProjects = new Set(),
+  runCmd,
+}) {
+  const leakedContainerIds = []
+  const leakedNetworkIds = []
+  if (!baseline) return { leakedContainerIds, leakedNetworkIds }
+
+  const baseContainers = new Set(baseline.containers ?? [])
+  const baseNetworks = new Set(baseline.networks ?? [])
+  const imageSet = new Set((knownImages ?? []).map((s) => String(s ?? '').trim()).filter(Boolean))
+  const mountPrefixes = [
+    storeDir,
+    toPosixMountVariant(storeDir),
+    taskDir,
+    toPosixMountVariant(taskDir),
+  ].filter(Boolean).map((p) => p.toLowerCase())
+
+  try {
+    const res = await runCmd({
+      argv: ['docker', 'ps', '-a', '--no-trunc', '--format', '{{json .}}'],
+      cwd: os.tmpdir(),
+      timeoutMs: 15_000,
+    })
+    if (res.code === 0 && res.stdout) {
+      for (const line of res.stdout.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        let row
+        try { row = JSON.parse(trimmed) } catch { continue }
+        const id = String(row.ID ?? row.Id ?? '').trim()
+        if (!id || baseContainers.has(id)) continue
+        const labels = String(row.Labels ?? '')
+        const taskMatch = /(?:^|,)vulfinder\.task=([^,]+)/.exec(labels)
+        if (taskMatch && taskMatch[1] !== taskId && otherTaskIds.has(taskMatch[1])) continue
+        const projMatch = /(?:^|,)com\.docker\.compose\.project=([^,]+)/.exec(labels)
+        if (projMatch && projMatch[1] !== composeProject && otherComposeProjects.has(projMatch[1])) continue
+
+        const name = String(row.Names ?? '').trim().replace(/^\//, '')
+        const networks = String(row.Networks ?? '')
+        const mounts = String(row.Mounts ?? '').toLowerCase()
+        const image = String(row.Image ?? '').trim()
+        const ownedByHeuristic = (
+          (taskMatch && taskMatch[1] === taskId)
+          || (projMatch && projMatch[1] === composeProject)
+          || /^vf[-_]/i.test(name)
+          || (composeProject && (name.includes(composeProject) || networks.includes(composeProject)))
+          || /(?:^|,)vf[-_]/i.test(networks)
+          || imageSet.has(image)
+          || mountPrefixes.some((prefix) => mounts.includes(prefix))
+        )
+        if (ownedByHeuristic) leakedContainerIds.push(id)
+      }
+    }
+  } catch { /* best-effort */ }
+
+  try {
+    const nRes = await runCmd({
+      argv: ['docker', 'network', 'ls', '--no-trunc', '--format', '{{json .}}'],
+      cwd: os.tmpdir(),
+      timeoutMs: 10_000,
+    })
+    if (nRes.code === 0 && nRes.stdout) {
+      for (const line of nRes.stdout.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        let row
+        try { row = JSON.parse(trimmed) } catch { continue }
+        const id = String(row.ID ?? row.Id ?? '').trim()
+        const name = String(row.Name ?? '').trim()
+        if (!id || !name || baseNetworks.has(id) || ['bridge', 'host', 'none'].includes(name)) continue
+        const labels = String(row.Labels ?? '')
+        const taskMatch = /(?:^|,)vulfinder\.task=([^,]+)/.exec(labels)
+        if (taskMatch && taskMatch[1] !== taskId && otherTaskIds.has(taskMatch[1])) continue
+        const projMatch = /(?:^|,)com\.docker\.compose\.project=([^,]+)/.exec(labels)
+        if (projMatch && projMatch[1] !== composeProject && otherComposeProjects.has(projMatch[1])) continue
+        if (
+          (taskMatch && taskMatch[1] === taskId)
+          || (projMatch && projMatch[1] === composeProject)
+          || /^vf[-_]/i.test(name)
+          || (composeProject && name.includes(composeProject))
+        ) {
+          leakedNetworkIds.push(id)
+        }
+      }
+    }
+  } catch { /* best-effort */ }
+
+  return { leakedContainerIds, leakedNetworkIds }
+}
+
+export async function teardownDockerEnvironment({
+  taskId,
+  composeProject,
+  envDir = null,
+  baseline = null,
+  storeDir = null,
+  taskDir = null,
+  knownImages = [],
+  otherTaskIds = new Set(),
+  otherComposeProjects = new Set(),
+  runCmd,
+  logger = null,
+}) {
   const cwd = envDir && existsSync(envDir) ? envDir : os.tmpdir()
+  // 1. Remove any non-compose containers attached to task networks FIRST so
+  //    `docker compose down` does not fail with "network has active endpoints".
+  try {
+    const preAttached = await listTaskContainers({ taskId, composeProject, runCmd })
+    const nonCompose = preAttached.filter((c) => !c.service)
+    if (nonCompose.length > 0) {
+      await runCmd({
+        argv: ['docker', 'rm', '-f', '-v', ...nonCompose.map((c) => c.fullId)],
+        cwd,
+        timeoutMs: 20_000,
+      })
+    }
+  } catch {
+    // Best-effort pre-sweep before compose down.
+  }
+
+  // 2. Tear down the compose project stack, anonymous volumes, and default network.
   if (composeProject) {
     try {
       await runCmd({
@@ -404,32 +665,50 @@ export async function teardownDockerEnvironment({ taskId, composeProject, envDir
       logger?.warn?.(`[vulfinder] docker compose down failed for ${composeProject}: ${error?.message ?? error}`)
     }
   }
+
+  // 3. Remove any remaining labeled, network-attached, or post-baseline task containers.
   try {
     const remaining = await listTaskContainers({ taskId, composeProject, runCmd })
-    if (remaining.length > 0) {
+    const { leakedContainerIds, leakedNetworkIds } = await findPostBaselineLeaks({
+      taskId,
+      composeProject,
+      baseline,
+      storeDir,
+      taskDir,
+      knownImages,
+      otherTaskIds,
+      otherComposeProjects,
+      runCmd,
+    })
+    const containerIds = [...new Set([...remaining.map((c) => c.fullId), ...leakedContainerIds])]
+    if (containerIds.length > 0) {
       await runCmd({
-        argv: ['docker', 'rm', '-f', '-v', ...remaining.map((c) => c.fullId)],
+        argv: ['docker', 'rm', '-f', '-v', ...containerIds],
         cwd,
         timeoutMs: 20_000,
       })
     }
+    if (leakedNetworkIds.length > 0) {
+      await runCmd({
+        argv: ['docker', 'network', 'rm', ...leakedNetworkIds],
+        cwd,
+        timeoutMs: 10_000,
+      }).catch(() => {})
+    }
   } catch (error) {
     logger?.warn?.(`[vulfinder] container cleanup failed for ${taskId}: ${error?.message ?? error}`)
   }
-  if (taskId) {
-    try {
-      const nets = await runCmd({
-        argv: ['docker', 'network', 'ls', '-q', '--filter', `label=${taskDockerLabel(taskId)}`],
-        cwd,
-        timeoutMs: 10_000,
-      })
-      const netIds = (nets.stdout ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-      if (netIds.length > 0) {
-        await runCmd({ argv: ['docker', 'network', 'rm', ...netIds], cwd, timeoutMs: 10_000 })
-      }
-    } catch {
-      // Best-effort network cleanup.
+
+  // 4. Remove any remaining labeled/compose networks and volumes.
+  try {
+    const taskNets = await listTaskNetworks({ taskId, composeProject, runCmd })
+    if (taskNets.length > 0) {
+      await runCmd({ argv: ['docker', 'network', 'rm', ...taskNets.map((n) => n.id)], cwd, timeoutMs: 10_000 })
     }
+  } catch {
+    // Best-effort network cleanup.
+  }
+  if (taskId) {
     try {
       const vols = await runCmd({
         argv: ['docker', 'volume', 'ls', '-q', '--filter', `label=${taskDockerLabel(taskId)}`],

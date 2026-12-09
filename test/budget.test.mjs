@@ -27,9 +27,19 @@ test('tool calls are unlimited by default', async (t) => {
   assert.equal(DEFAULT_CONFIG.maxPlannerRounds, null)
   assert.equal(DEFAULT_CONFIG.maxPlannerTurns, null)
   assert.equal(DEFAULT_CONFIG.maxWorkerTurns, null)
+  assert.equal(DEFAULT_CONFIG.maxSeconds, null)
   assert.equal(service.config.maxToolCalls, undefined)
   assert.equal(service.config.maxWorkerToolCalls, undefined)
   assert.doesNotThrow(() => service.assertBudget('tool', { role: 'worker', intentId: 'anything' }))
+
+  const unlimitedTime = new VulfinderService({
+    store: await TaskStore.create(dir, { taskId: 'task-unlimited-time', goal: 'Unlimited wall clock.' }),
+    runtime: { async run() { return { text: '' } }, async disposeAll() {} },
+  })
+  t.after(async () => { await unlimitedTime.close() })
+  unlimitedTime.startedAt = Date.now() - 24 * 60 * 60 * 1000
+  assert.equal(unlimitedTime.budgetExhausted(), null)
+  assert.doesNotThrow(() => unlimitedTime.assertBudget())
 })
 
 test('wall-clock budget exhaustion is paused_budget, not a planner protocol error', async (t) => {

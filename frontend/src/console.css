@@ -280,7 +280,21 @@
   padding: 9px 8px;
   text-align: left;
 }
-.vf-console .vf-task-option + .vf-task-option { margin-top: 2px; }
+.vf-task-row { display: flex; align-items: center; border-radius: 5px; }
+.vf-task-row + .vf-task-row { margin-top: 2px; }
+.vf-task-row.is-selected { background: color-mix(in srgb, var(--vf-accent) 7%, var(--vf-panel)); }
+.vf-task-row .vf-task-option { flex: 1; min-width: 0; width: 0; }
+.vf-console .vf-task-delete { display: flex; flex-shrink: 0; padding: 8px; margin-right: 2px; color: var(--vf-muted); border-radius: 5px; }
+.vf-console .vf-task-delete:hover { color: var(--vf-red); background: color-mix(in srgb, var(--vf-red) 7%, var(--vf-panel)); }
+.vf-console .vf-dialog-backdrop { position: absolute; inset: 0; z-index: 15; display: flex; align-items: center; justify-content: center; padding: 14px; background: #17203338; }
+.vf-delete-dialog { width: min(360px, 100%); min-width: 0; padding: 18px; border: 1px solid var(--vf-line); border-radius: 10px; background: var(--vf-panel); box-shadow: 0 10px 35px var(--vf-overlay-shadow); }
+.vf-delete-dialog h3 { margin: 0 0 10px; font-size: 14px; }
+.vf-delete-dialog p { margin: 8px 0; color: var(--vf-muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.vf-delete-dialog .vf-delete-task-name { color: var(--vf-text); font-weight: 500; max-height: 100px; overflow: auto; }
+.vf-delete-dialog .vf-delete-error { color: var(--vf-red); max-height: 130px; overflow: auto; }
+.vf-dialog-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+.vf-console .vf-dialog-actions button { display: flex; align-items: center; gap: 5px; padding: 7px 10px; border: 1px solid var(--vf-line); border-radius: 6px; }
+.vf-console .vf-dialog-actions .vf-danger-button { color: var(--vf-red); border-color: color-mix(in srgb, var(--vf-red) 30%, var(--vf-line)); }
 .vf-console .vf-task-option:hover,
 .vf-console .vf-task-option:focus-visible { background: var(--vf-raised); }
 .vf-console .vf-task-option.is-selected {

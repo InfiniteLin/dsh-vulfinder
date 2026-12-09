@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, Search, X } from "lucide-react";
+import { Check, ChevronDown, Search, Trash2, X } from "lucide-react";
 import type { TaskSummary } from "./types";
 
 function displayTitle(task?: TaskSummary) {
@@ -20,10 +20,11 @@ function updatedAt(value?: string) {
   });
 }
 
-export function TaskSwitcher({ tasks, taskId, onChange, renderStatus, disabled = false }: {
+export function TaskSwitcher({ tasks, taskId, onChange, onDelete, renderStatus, disabled = false }: {
   tasks: TaskSummary[];
   taskId: string;
   onChange: (id: string) => void;
+  onDelete: (task: TaskSummary) => void;
   renderStatus: (status: string) => React.ReactNode;
   disabled?: boolean;
 }) {
@@ -95,7 +96,8 @@ export function TaskSwitcher({ tasks, taskId, onChange, renderStatus, disabled =
           </div>
           <div ref={list} className="vf-task-options" aria-label="审计任务列表">
             {filtered.map((task) => (
-              <button key={task.taskId} className={`vf-task-option ${task.taskId === taskId ? "is-selected" : ""}`}
+              <div key={task.taskId} className={`vf-task-row ${task.taskId === taskId ? "is-selected" : ""}`}>
+              <button className={`vf-task-option ${task.taskId === taskId ? "is-selected" : ""}`}
                 data-task-id={task.taskId} aria-current={task.taskId === taskId ? "true" : undefined}
                 title={task.goal} onClick={() => { onChange(task.taskId); close(); }}>
                 <span className="vf-task-option-heading">
@@ -108,6 +110,9 @@ export function TaskSwitcher({ tasks, taskId, onChange, renderStatus, disabled =
                   {updatedAt(task.updatedAt) && <time dateTime={task.updatedAt}>{updatedAt(task.updatedAt)}</time>}
                 </span>
               </button>
+              <button className="vf-task-delete" aria-label={`删除任务：${displayTitle(task)}`} title="删除任务"
+                onClick={() => { close(); onDelete(task); }}><Trash2 size={14} /></button>
+              </div>
             ))}
             {!filtered.length && <div className="vf-task-no-results" role="status">没有匹配的任务，试试其他名称或 ID</div>}
           </div>

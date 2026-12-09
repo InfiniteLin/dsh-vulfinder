@@ -87,7 +87,7 @@ const SECRET_PATTERNS = [
   /(api[_-]?key\s*[:=]\s*)[^\s,;"']+/gi,
   /(authorization\s*[:=]\s*bearer\s+)[^\s,;"']+/gi,
   /(token\s*[:=]\s*)[^\s,;"']+/gi,
-  /(sk-[A-Za-z0-9_-]{12,})/g,
+  /(?<![A-Za-z0-9])(sk-[A-Za-z0-9_-]{12,})/g,
 ]
 
 export function redactSecrets(text) {

@@ -1,9 +1,10 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { ensureFindingReport } from './finding-reports.mjs'
+import { ensureFindingReport, ensureVerificationReport, hasVerificationReport } from './finding-reports.mjs'
 import { composeProjectFor } from './env-docker.mjs'
 import { normalizeWorkerLimit } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
+import { normalizeVerifyMinScore } from './verify-threshold.mjs'
 import {
   abortError,
   atomicWriteJson,
@@ -28,6 +29,7 @@ function baseState(task) {
     constraints: task.constraints ?? [],
     model: task.model ?? null,
     roleModels: normalizeRoleModels(task.roleModels),
+    verifyMinScore: normalizeVerifyMinScore(task.verifyMinScore),
     status: 'running',
     reason: null,
     owner: null,
@@ -123,6 +125,16 @@ export function applyEvent(state, event) {
       }
       state.goalMet = state.goals.every((item) => item.status === 'met')
       if (payload.evidenceId) addEdge(state, payload.evidenceId, `task:${state.taskId}`, 'proves')
+      break
+    }
+    case 'goal_reopened': {
+      for (const goal of state.goals) {
+        if (goal.status === 'met') {
+          goal.status = 'open'
+          goal.reopenedAt = event.at
+        }
+      }
+      state.goalMet = false
       break
     }
     case 'intent_added': {
@@ -259,6 +271,7 @@ export class TaskStore {
   }
 
   async open() {
+    if (this.retired) throw new Error('task has been deleted')
     const snapshot = await readSnapshot(this.stateFile)
     if (snapshot) {
       this.state = snapshot
@@ -286,11 +299,15 @@ export class TaskStore {
     }
     // Reports are derived artifacts: backfill older findings without changing
     // task events, verification status, ownership or scheduler lifecycle.
-    for (const finding of Object.values(this.state.findings)) await ensureFindingReport(this, finding)
+    for (const finding of Object.values(this.state.findings)) {
+      await ensureFindingReport(this, finding)
+      if (hasVerificationReport(finding)) await ensureVerificationReport(this, finding)
+    }
     return this
   }
 
   async append(event) {
+    if (this.retired) throw new Error('task has been deleted')
     throwIfAborted(event.signal)
     const seq = (this.state?.seq ?? 0) + 1
     const full = {
@@ -343,6 +360,7 @@ export class TaskStore {
 
   async flush() {
     this.clearSnapshotTimer()
+    if (this.retired) return this.writeChain
     if (!this.state) {
       await this.writeChain
       return
@@ -434,6 +452,42 @@ export class TaskStore {
   async close() {
     await this.flush().catch(() => {})
     this.waiters.clear()
+  }
+
+  async assertDirectDirectory() {
+    // Reject linked directories BEFORE any lifecycle write as well as before
+    // moving, so a forged task directory cannot mutate another task.
+    const tasksDir = path.resolve(this.root, 'tasks')
+    const source = path.resolve(this.dir)
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(this.taskId) || path.dirname(source) !== tasksDir) {
+      throw new Error('invalid task directory')
+    }
+    const actualTasks = await fs.realpath(tasksDir)
+    const actualSource = await fs.realpath(source)
+    if ((await fs.lstat(source)).isSymbolicLink() || path.dirname(actualSource) !== actualTasks) {
+      throw new Error('refusing to delete a linked task directory')
+    }
+    return source
+  }
+
+  async moveToTrash() {
+    // The caller holds the owner lease and has drained all Agents.
+    const source = await this.assertDirectDirectory()
+    if (this.state.owner) await this.patchTask({ owner: null })
+    await this.flush()
+    const trashRoot = path.join(path.resolve(this.root), '.trash')
+    await fs.mkdir(trashRoot, { recursive: true })
+    if ((await fs.lstat(trashRoot)).isSymbolicLink()) throw new Error('refusing to use a linked trash directory')
+    const destination = path.join(trashRoot, `${this.taskId}-${newId('deleted')}`)
+    this.retired = true
+    try { await fs.rename(source, destination) }
+    catch (error) { this.retired = false; throw error }
+    this.clearSnapshotTimer()
+    this.waiters.clear()
+    // The lock no longer guards a visible task. A manually restored task must
+    // not inherit a stale lease from the still-running desktop process.
+    await fs.unlink(path.join(destination, 'owner.lock')).catch(() => {})
+    return destination
   }
 }
 

@@ -2,25 +2,28 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { reportDescriptor } from './finding-reports.mjs'
 import { Orchestrator } from './orchestrator.mjs'
-import { graphOverview, addGoal, frontier, patchIntent, updateEnvironment } from './graph.mjs'
+import { graphOverview, addGoal, frontier, patchIntent, updateEnvironment, markFindingSkipped } from './graph.mjs'
 import { BridgeModelGateway, DshModelGateway, ModelError, callModel } from './model.mjs'
 import { PlannerProtocolError, runPlannerAgent, runPlannerTurn } from './planner.mjs'
 import { TaskStore, listTaskIds } from './store.mjs'
-import { registerService, unregisterService } from './registry.mjs'
+import { registerService, unregisterService, activeTaskIds } from './registry.mjs'
 import { runWorker, runWorkerAgent, workerAgentPrompt } from './worker.mjs'
 import { runVerifier, runVerifierAgent, verifierAgentPrompt } from './verifier.mjs'
 import { builderAgentPrompt, runBuilder, runBuilderAgent, TERMINAL_ENV_STATUSES } from './builder.mjs'
-import { cleanupOwnerContainers, composeProjectFor, teardownDockerEnvironment } from './env-docker.mjs'
+import { captureDockerBaseline, cleanupOwnerContainers, composeProjectFor, teardownDockerEnvironment } from './env-docker.mjs'
 import { DshSubagentRuntime } from './subagent.mjs'
 import { BudgetError, runArgv } from './tools/runtime.mjs'
 import { DEFAULT_WORKER_LIMIT, normalizeWorkerLimit, workerCapacity } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
+import { DEFAULT_VERIFY_MIN_SCORE, normalizeVerifyMinScore, triageFinding } from './verify-threshold.mjs'
 import {
   abortError,
+  atomicWriteJson,
   isAbortError,
   newId,
   normalizeScope,
   nowIso,
+  readJson,
   sleep,
   summarizeTaskTitle,
   throwIfAborted,
@@ -32,7 +35,7 @@ export const DEFAULT_CONFIG = {
   maxWorkerTurns: null,
   maxPlannerRounds: null,
   maxPlannerRoundsPerSession: null,
-  maxSeconds: 5400,
+  maxSeconds: null,
   modelRetries: 1,
   modelRetryDelayMs: 30,
   commandTimeoutMs: 15_000,
@@ -42,7 +45,7 @@ export const DEFAULT_CONFIG = {
 
 const FINISHED = new Set(['done', 'cancelled'])
 const PAUSED = new Set(['paused', 'paused_model', 'paused_error', 'paused_budget', 'paused_env'])
-const RESUMABLE = new Set([...PAUSED])
+const RESUMABLE = new Set([...PAUSED, 'done', 'cancelled'])
 const TERMINAL = new Set(['done', 'cancelled', 'paused_model', 'paused_error', 'paused_budget', 'paused_env'])
 
 // In-process ownership table. A pid alone is not enough: after a crash the OS
@@ -57,6 +60,11 @@ const LOCK_RETRY_MS = 10
 
 function lockFileFor(dir) {
   return path.join(dir, 'owner.lock')
+}
+
+function cleanupErrorMessage(error) {
+  if (Array.isArray(error?.errors)) return error.errors.map(cleanupErrorMessage).join('；')
+  return String(error?.message ?? error)
 }
 
 async function readOwnerLock(file) {
@@ -122,7 +130,11 @@ export class VulfinderService {
     this.verifierQueue = []
     this.verifierJobs = new Map()
     this.builderJob = null
+    this.hostSlotBlocked = false
     this.dockerUsed = false
+    this.commandUsed = false
+    this.dockerBaseline = null
+    this.dockerBaselinePromise = null
     this.dockerOwners = new Set()
     this.dockerRunner = config.dockerRunner ?? null
     this.launchDocker = config.launchDocker ?? undefined
@@ -144,7 +156,7 @@ export class VulfinderService {
     this.activeAgents = new Map()
   }
 
-  static async start({ dir = process.cwd(), taskDir = null, title = null, goal, scope = [], constraints = [], model = null, roleModels = null, gateway = null, runtime = null, mainAgent = null, config = {}, logger = null }) {
+  static async start({ dir = process.cwd(), taskDir = null, title = null, goal, scope = [], constraints = [], model = null, roleModels = null, verifyMinScore = undefined, gateway = null, runtime = null, mainAgent = null, config = {}, logger = null }) {
     if (!String(goal ?? '').trim()) throw new Error('goal is required')
     if (!gateway?.complete && !runtime?.run) {
       throw new Error('a model gateway or a DSH subagent runtime is required')
@@ -171,6 +183,7 @@ export class VulfinderService {
       constraints: Array.isArray(constraints) ? constraints.map(String) : [],
       model,
       roleModels: normalizeRoleModels(roleModels),
+      verifyMinScore: normalizeVerifyMinScore(verifyMinScore),
       workerLimit: normalizeWorkerLimit(config.maxWorkers),
       createdAt: nowIso(),
     }
@@ -229,6 +242,7 @@ export class VulfinderService {
   }
 
   async acquireOwnership() {
+    if (this.closed) throw new Error('task handle is closed')
     if (this.ownedElsewhere) {
       throw new Error(`task ${this.store.taskId} is owned by another live process`)
     }
@@ -612,7 +626,7 @@ export class VulfinderService {
       throw new Error('DSH subagents service is unavailable')
     }
     const job = { intentId, parent, subagents, preset: resolvedPreset, signal, usePlannerSpawn }
-    if (this.workerJobs.size < this.workerCapacity) {
+    if (this.canStartWorker()) {
       this.startWorkerJob(job)
       return { queued: false, intentId, activeWorkers: this.workerJobs.size, workerLimit: this.workerLimit, queueDepth: this.workerQueue.length }
     }
@@ -644,17 +658,58 @@ export class VulfinderService {
     return results
   }
 
+  isSubagentLimitError(error) {
+    return /subagent limit reached|active child limit/i.test(String(error?.message ?? error ?? ''))
+  }
+
+  activeSubagentCount() {
+    return this.workerJobs.size + this.verifierJobs.size
+  }
+
+  canStartWorker() {
+    if (this.hostSlotBlocked) return false
+    return this.activeSubagentCount() < this.workerCapacity
+  }
+
+  canStartVerifier() {
+    if (this.hostSlotBlocked) return false
+    if (this.builderJob || this.store.state?.environment?.status === 'building') return false
+    return this.activeSubagentCount() < this.workerCapacity
+  }
+
   startWorkerJob(job) {
     if (this.workerJobs.has(job.intentId)) return
     // Reserve the slot synchronously, before the first await,
     // so a parallel Planner tool call cannot exceed workerLimit.
     const entry = { ...job, startedAt: nowIso(), promise: null }
     this.workerJobs.set(job.intentId, entry)
+    let requeuedForCapacity = false
     const runner = job.usePlannerSpawn
       ? this.runWorkerAsPlanner(job)
       : this.runWorkerViaRuntime(job)
     entry.promise = runner
+      .then((result) => {
+        if (result?.requeuedForCapacity) {
+          requeuedForCapacity = true
+        }
+        return result
+      })
       .catch(async (error) => {
+        if (this.isSubagentLimitError(error) && this.store.state.status === 'running' && !this.stopReason) {
+          requeuedForCapacity = true
+          this.hostSlotBlocked = true
+          const current = this.store.state.intents[job.intentId]
+          if (current?.status === 'running') {
+            await patchIntent(this.store, job.intentId, {
+              status: 'pending',
+              attempts: Math.max(0, (current.attempts ?? 1) - 1),
+            }).catch(() => {})
+          }
+          if (!this.workerQueue.some((item) => item.intentId === job.intentId)) {
+            this.workerQueue.unshift(job)
+          }
+          return { intentId: job.intentId, status: 'pending', requeuedForCapacity: true }
+        }
         // Includes failures before runWorkerAsPlanner enters its own try block
         // (prompt construction, state writes, etc.). Never leave a ghost running.
         const current = this.store.state.intents[job.intentId]
@@ -671,8 +726,12 @@ export class VulfinderService {
       .finally(async () => {
         await this.cleanupOwnerDocker(job.intentId)
         this.workerJobs.delete(job.intentId)
-        this.drainWorkerQueue()
-        this.notifyProgress()
+        if (!requeuedForCapacity) {
+          this.hostSlotBlocked = false
+          this.drainVerifierQueue()
+          this.drainWorkerQueue()
+          this.notifyProgress()
+        }
         this.resolveWorkerWaiters()
       })
   }
@@ -709,6 +768,27 @@ export class VulfinderService {
         }
         return { intentId, status: store.state.intents[intentId]?.status ?? 'aborted' }
       }
+      if (this.isSubagentLimitError(error) && store.state.status === 'running' && !this.stopReason) {
+        this.hostSlotBlocked = true
+        if (current?.status === 'running') {
+          await patchIntent(store, intentId, {
+            status: 'pending',
+            attempts: Math.max(0, (current.attempts ?? 1) - 1),
+          })
+        }
+        const job = this.workerJobs.get(intentId)
+        if (job && !this.workerQueue.some((item) => item.intentId === intentId)) {
+          this.workerQueue.unshift({
+            intentId: job.intentId,
+            parent: job.parent,
+            subagents: job.subagents,
+            preset: job.preset,
+            signal: job.signal,
+            usePlannerSpawn: job.usePlannerSpawn,
+          })
+        }
+        return { intentId, status: 'pending', requeuedForCapacity: true }
+      }
       if (current?.status === 'running') {
         await patchIntent(store, intentId, {
           status: 'failed',
@@ -720,16 +800,36 @@ export class VulfinderService {
     }
   }
 
-  async enqueueVerifier({ findingId, parent = null, subagents = null, preset = undefined, signal = null }) {
+  async enqueueVerifier({ findingId, parent = null, subagents = null, preset = undefined, force = false, auto = false, signal = null }) {
     const finding = this.store.state.findings[findingId]
     if (!finding) throw new Error(`finding not found: ${findingId}`)
     if (this.store.state.status !== 'running') throw new Error(`task is not running: ${this.store.state.status}`)
+    const existingStatus = finding.verification?.status ?? 'unverified'
+    if (!force && (existingStatus === 'verified' || existingStatus === 'rejected')) {
+      return {
+        findingId,
+        queued: false,
+        alreadySettled: true,
+        status: existingStatus,
+      }
+    }
     if (this.verifierJobs.has(findingId) || this.verifierQueue.some((job) => job.findingId === findingId)) {
       return {
         findingId,
         queued: this.verifierQueue.some((job) => job.findingId === findingId),
         alreadyQueued: true,
         status: finding.verification?.status ?? 'verifying',
+      }
+    }
+    if (auto && existingStatus === 'unverified') {
+      // Automatic dispatch only: an explicit Planner/user request always verifies.
+      const triage = triageFinding(finding, this.verifyMinScore)
+      if (!triage.verify) {
+        const reason = `预估 CVSS ${triage.score.toFixed(1)} 低于复核阈值 ${triage.threshold.toFixed(1)}，判定为低价值，未自动复核；如需复核可在控制台点击“仍要复核”，或由 Planner 调用 verify_finding。`
+        await markFindingSkipped(this.store, findingId, { reason, threshold: triage.threshold })
+        await this.store.append({ type: 'milestone', payload: { kind: 'verification_skipped', findingId, score: triage.score, threshold: triage.threshold } })
+        this.notifyProgress()
+        return { findingId, queued: false, skipped: true, status: 'skipped', estimateScore: triage.score, threshold: triage.threshold }
       }
     }
     const ctx = this.lastPlannerContext
@@ -758,7 +858,7 @@ export class VulfinderService {
       preset: effectivePreset,
       signal,
     }
-    if (this.verifierJobs.size < this.workerCapacity) {
+    if (this.canStartVerifier()) {
       this.startVerifierJob(job)
       return { findingId, queued: false, status: 'verifying' }
     }
@@ -770,19 +870,30 @@ export class VulfinderService {
     if (this.verifierJobs.has(job.findingId)) return
     const entry = { ...job, startedAt: nowIso(), promise: null }
     this.verifierJobs.set(job.findingId, entry)
+    let requeuedForCapacity = false
     entry.promise = this.runVerifierJob(job)
+      .then((result) => {
+        if (result?.requeuedForCapacity) {
+          requeuedForCapacity = true
+        }
+        return result
+      })
       .catch((error) => ({ findingId: job.findingId, error: error?.message ?? String(error) }))
       .finally(() => {
         this.verifierJobs.delete(job.findingId)
-        this.drainVerifierQueue()
-        this.notifyProgress()
+        if (!requeuedForCapacity) {
+          this.hostSlotBlocked = false
+          this.drainVerifierQueue()
+          this.drainWorkerQueue()
+          this.notifyProgress()
+        }
         this.resolveWorkerWaiters()
       })
   }
 
   drainVerifierQueue() {
     if (this.closed || this.store.state.status !== 'running' || this.stopReason) return
-    while (this.verifierJobs.size < this.workerCapacity && this.verifierQueue.length > 0) {
+    while (this.canStartVerifier() && this.verifierQueue.length > 0) {
       const job = this.verifierQueue.shift()
       if (!job) break
       if (!this.store.state.findings[job.findingId]) continue
@@ -816,6 +927,7 @@ export class VulfinderService {
           agents: this.runtime?.agents ?? null,
           presets: preset ? { verifier: preset } : {},
           roleBinding: Boolean(this.runtime?.roleBinding),
+          getDefaultModel: this.runtime?.getDefaultModel ?? null,
           delivery: 'caller',
           maxDepth: 2,
           logger: this.logger,
@@ -872,6 +984,13 @@ export class VulfinderService {
           }).catch(() => {})
         }
         return { findingId, status: 'aborted' }
+      }
+      if (this.isSubagentLimitError(error) && store.state.status === 'running' && !this.stopReason) {
+        this.hostSlotBlocked = true
+        if (!this.verifierQueue.some((item) => item.findingId === findingId)) {
+          this.verifierQueue.unshift({ findingId, parent, subagents, preset, signal })
+        }
+        return { findingId, status: 'verifying', requeuedForCapacity: true }
       }
       const current = store.state.findings[findingId]
       if (current?.verification?.status === 'verifying') {
@@ -936,6 +1055,9 @@ export class VulfinderService {
       .catch((error) => ({ status: 'failed', error: error?.message ?? String(error) }))
       .finally(() => {
         if (this.builderJob === job) this.builderJob = null
+        this.hostSlotBlocked = false
+        this.drainVerifierQueue()
+        this.drainWorkerQueue()
         this.notifyProgress()
         this.resolveWorkerWaiters()
       })
@@ -973,6 +1095,7 @@ export class VulfinderService {
           agents: this.runtime?.agents ?? null,
           presets: preset ? { builder: preset } : {},
           roleBinding: Boolean(this.runtime?.roleBinding),
+          getDefaultModel: this.runtime?.getDefaultModel ?? null,
           delivery: 'caller',
           maxDepth: 2,
           logger: this.logger,
@@ -1048,6 +1171,36 @@ export class VulfinderService {
     if (clean) this.dockerOwners.add(clean)
   }
 
+  markCommandUsed() {
+    this.commandUsed = true
+  }
+
+  async ensureDockerBaseline() {
+    if (this.dockerBaseline) return this.dockerBaseline
+    const baselineFile = path.join(this.store.dir, 'env', '.docker-baseline.json')
+    if (!this.dockerBaselinePromise) {
+      this.dockerBaselinePromise = (async () => {
+        const persisted = await readJson(baselineFile, null).catch(() => null)
+        if (persisted && Array.isArray(persisted.containers)) {
+          this.dockerBaseline = persisted
+          return persisted
+        }
+        const envDir = path.join(this.store.dir, 'env')
+        const runCmd = async ({ argv, cwd = envDir, timeoutMs = 10_000 }) => {
+          if (typeof this.dockerRunner === 'function') {
+            return this.dockerRunner({ argv, cwd, timeoutMs, env: {} })
+          }
+          return runArgv({ argv, cwd, timeoutMs, env: {} })
+        }
+        const baseline = await captureDockerBaseline({ runCmd })
+        this.dockerBaseline = baseline
+        await atomicWriteJson(baselineFile, baseline).catch(() => {})
+        return baseline
+      })().catch(() => null)
+    }
+    return this.dockerBaselinePromise
+  }
+
   async cleanupOwnerDocker(ownerId) {
     const clean = ownerId ? String(ownerId).trim() : ''
     if (!clean || !this.dockerOwners.has(clean)) return
@@ -1069,7 +1222,10 @@ export class VulfinderService {
 
   async teardownEnvironment() {
     const env = this.store?.state?.environment
-    if (!this.dockerUsed && (!env || (env.status === 'idle' && (!env.containers || env.containers.length === 0)))) return
+    const baselineFile = path.join(this.store.dir, 'env', '.docker-baseline.json')
+    const persistedBaseline = this.dockerBaseline ?? await readJson(baselineFile, null).catch(() => null)
+    const envActive = env && (env.status !== 'idle' || (env.containers && env.containers.length > 0))
+    if (!this.dockerUsed && !this.commandUsed && !envActive && !persistedBaseline) return
     this.dockerOwners.clear()
     const envDir = path.join(this.store.dir, 'env')
     const runCmd = async ({ argv, cwd = envDir, timeoutMs = 30_000 }) => {
@@ -1078,10 +1234,19 @@ export class VulfinderService {
       }
       return runArgv({ argv, cwd, timeoutMs, env: { COMPOSE_PROJECT_NAME: env?.composeProject ?? '' } })
     }
+    const otherTaskIds = new Set(activeTaskIds().filter((id) => id !== this.store.taskId))
+    const otherComposeProjects = new Set([...otherTaskIds].map((id) => composeProjectFor(id)))
+    const knownImages = (env?.containers ?? []).map((c) => c.image).filter(Boolean)
     await teardownDockerEnvironment({
       taskId: this.store.taskId,
       composeProject: env?.composeProject ?? composeProjectFor(this.store.taskId),
       envDir,
+      baseline: persistedBaseline,
+      storeDir: this.store.dir,
+      taskDir: this.store.state?.taskDir ?? null,
+      knownImages,
+      otherTaskIds,
+      otherComposeProjects,
       runCmd,
       logger: this.logger,
     })
@@ -1089,7 +1254,7 @@ export class VulfinderService {
 
   drainWorkerQueue() {
     if (this.closed || this.store.state.status !== 'running' || this.stopReason) return
-    while (this.workerJobs.size < this.workerCapacity && this.workerQueue.length > 0) {
+    while (this.canStartWorker() && this.workerQueue.length > 0) {
       const job = this.workerQueue.shift()
       if (!job) break
       const intent = this.store.state.intents[job.intentId]
@@ -1102,6 +1267,27 @@ export class VulfinderService {
     const selected = this.store.state.roleModels?.[role]
     if (typeof selected === 'string' && selected.trim()) return selected.trim()
     return this.store.state.model ?? null
+  }
+
+  get verifyMinScore() {
+    const stored = this.store.state.verifyMinScore
+    return typeof stored === 'number' ? stored : DEFAULT_VERIFY_MIN_SCORE
+  }
+
+  async setVerifyMinScore(score) {
+    const next = normalizeVerifyMinScore(score)
+    const operation = this.workerLimitChanges.then(() => this.applyVerifyMinScore(next))
+    this.workerLimitChanges = operation.catch(() => {})
+    return operation
+  }
+
+  async applyVerifyMinScore(next) {
+    const acquired = !this.owner
+    await this.acquireOwnership()
+    try {
+      await this.store.append({ type: 'task_patch', payload: { patch: { verifyMinScore: next } } })
+      return this.status()
+    } finally { if (acquired && !this.doing) await this.releaseOwnership() }
   }
 
   async setRoleModels(roleModels) {
@@ -1133,8 +1319,8 @@ export class VulfinderService {
     try {
       await this.store.append({ type: 'task_patch', payload: { patch: { workerLimit: next } } })
       this.workerLimit = next
-      this.drainWorkerQueue()
       this.drainVerifierQueue()
+      this.drainWorkerQueue()
       return this.status()
     } finally { if (acquired && !this.doing) await this.releaseOwnership() }
   }
@@ -1251,6 +1437,7 @@ export class VulfinderService {
         agents: this.runtime?.agents ?? null,
         presets: preset ? { worker: preset } : {},
         roleBinding: Boolean(this.runtime?.roleBinding),
+        getDefaultModel: this.runtime?.getDefaultModel ?? null,
         delivery: 'caller',
         maxDepth: 2,
         logger: this.logger,
@@ -1286,6 +1473,27 @@ export class VulfinderService {
           }
         }
         return { intentId, status: store.state.intents[intentId]?.status ?? 'aborted' }
+      }
+      if (this.isSubagentLimitError(error) && store.state.status === 'running' && !this.stopReason) {
+        this.hostSlotBlocked = true
+        if (current?.status === 'running') {
+          await patchIntent(store, intentId, {
+            status: 'pending',
+            attempts: Math.max(0, (current.attempts ?? 1) - 1),
+          })
+        }
+        const job = this.workerJobs.get(intentId)
+        if (job && !this.workerQueue.some((item) => item.intentId === intentId)) {
+          this.workerQueue.unshift({
+            intentId: job.intentId,
+            parent: job.parent,
+            subagents: job.subagents,
+            preset: job.preset,
+            signal: job.signal,
+            usePlannerSpawn: job.usePlannerSpawn,
+          })
+        }
+        return { intentId, status: 'pending', requeuedForCapacity: true }
       }
       if (current?.status === 'running') {
         await patchIntent(store, intentId, {
@@ -1331,9 +1539,10 @@ export class VulfinderService {
 
     const maxPerSession = this.config.maxPlannerRoundsPerSession
     const plannerModel = this.modelForRole('planner')
+    const modelKey = JSON.stringify(this.runtime.resolveModelOptions?.(plannerModel) ?? plannerModel)
     if (this.plannerSession) {
       const expired = Number.isFinite(maxPerSession) && maxPerSession > 0 && this.plannerSession.rounds >= maxPerSession
-      const modelChanged = (this.plannerSession.model ?? null) !== plannerModel
+      const modelChanged = (this.plannerSession.modelKey ?? JSON.stringify(this.plannerSession.model ?? null)) !== modelKey
       if (!this.plannerSession.handle.reusable || this.plannerSession.handle.closed || expired || modelChanged) {
         await this.closePlannerSession()
       }
@@ -1406,6 +1615,7 @@ export class VulfinderService {
           rounds: 1,
           childId: handle.childId ?? null,
           model: plannerModel,
+          modelKey,
         }
       }
       return handle.firstRound
@@ -1455,9 +1665,13 @@ export class VulfinderService {
   }
 
   async disposeAgents() {
-    await this.closePlannerSession()
     const runtimes = [...new Set([this.runtime, ...this.childRuntimes, ...this.sessionRuntimes].filter(Boolean))]
-    const settled = await Promise.allSettled(runtimes.map(runtime => runtime.disposeAll?.()))
+    // A persistent Planner can be waiting for host teardown to settle its
+    // activation. Start teardown before awaiting the session's close promise.
+    const settled = await Promise.allSettled([
+      ...runtimes.map(runtime => Promise.resolve().then(() => runtime.disposeAll?.())),
+      this.closePlannerSession(),
+    ])
     const failures = settled.filter(result => result.status === 'rejected').map(result => result.reason)
     if (failures.length) throw new AggregateError(failures, 'task Agent cleanup failed')
   }
@@ -1467,37 +1681,59 @@ export class VulfinderService {
   async terminate() {
     if (this.termination) return this.termination
     this.termination = (async () => {
-      if (this.store.state.status === 'done') return this.status()
-      const failures = []
+      await this.acquireOwnership()
       try {
-        if (!FINISHED.has(this.store.state.status)) await this.cancel()
-        else if (this.store.state.status === 'cancelled') {
-          await this.acquireOwnership()
-          try {
-            this.abortController?.abort()
-            await this.drainCancelledTask()
-            await this.acquireOwnership()
-            await this.settleCancelledIntents()
-          } finally { await this.releaseOwnership() }
+        const completed = this.store.state.status === 'done'
+        this.stopReason = completed ? 'complete' : 'cancel'
+        await this.store.patchTask({
+          ...(!completed ? { status: 'cancelled', reason: 'cancelled_by_user' } : {}),
+          terminationStatus: 'stopping', terminationError: null,
+        })
+        this.abortController?.abort()
+        // Interrupt ALL sessions before waiting for any cleanup. Main may be
+        // awaiting a child, and a child teardown may need Main to become idle.
+        const sessions = [
+          ...[...this.sessionRuntimes].map(runtime => Promise.resolve().then(() => runtime.terminateSessions?.())),
+          ...(!completed ? [Promise.resolve().then(async () => {
+            this.mainAgent?.cancel?.({ kind: 'user' })
+            await this.mainAgent?.whenIdle?.()
+          })] : []),
+        ]
+        const settled = await Promise.allSettled([this.drainCancelledTask(), ...sessions])
+        // The scheduler can release its lease while draining.
+        await this.acquireOwnership()
+        if (!completed) await this.settleCancelledIntents()
+        const failures = settled.filter(result => result.status === 'rejected').map(result => result.reason)
+        if (failures.length) {
+          const detail = failures.map(error => cleanupErrorMessage(error)).join('；')
+          await this.store.patchTask({ terminationStatus: 'failed', terminationError: detail })
+          throw new Error(`任务终止未全部完成，请重试：${detail}`)
         }
-      } catch (error) {
-        if (this.store.state.status !== 'cancelled') throw error
-        failures.push(error)
-      }
-      try {
-        if (typeof this.mainAgent?.cancel === 'function') {
-          this.mainAgent.cancel({ kind: 'user' })
-        }
-      } catch (error) { failures.push(error) }
-      const sessions = await Promise.allSettled([
-        Promise.resolve().then(() => this.mainAgent?.whenIdle?.()),
-        ...[...this.sessionRuntimes].map(runtime => Promise.resolve().then(() => runtime.terminateSessions?.())),
-      ])
-      failures.push(...sessions.filter(result => result.status === 'rejected').map(result => result.reason))
-      if (failures.length) throw new AggregateError(failures, '任务终止未全部完成，请重试')
-      return this.status()
+        await this.store.patchTask({ terminationStatus: 'complete', terminationError: null })
+        return this.status()
+      } finally { await this.releaseOwnership() }
     })().finally(() => { this.termination = null })
     return this.termination
+  }
+
+  async deleteTask() {
+    if (this.deletion) return this.deletion
+    this.deletion = (async () => {
+      await this.store.assertDirectDirectory()
+      await this.terminate()
+      await this.acquireOwnership()
+      try {
+        const trashDir = await this.store.moveToTrash()
+        this.closed = true
+        this.stopReason = 'delete'
+        unregisterService(this)
+        // The owner lock moved with the task. Never write to its old path again.
+        this.clearLocalOwner()
+        this.closePromise = Promise.resolve()
+        return { taskId: this.store.taskId, deleted: true, trashDir }
+      } catch (error) { await this.releaseOwnership(); throw error }
+    })().finally(() => { this.deletion = null })
+    return this.deletion
   }
 
   async drainCancelledTask() {
@@ -1572,7 +1808,12 @@ export class VulfinderService {
    * budget exhaustion as a Planner bug.
    */
   budgetExhausted() {
-    if (this.startedAt && Date.now() - this.startedAt > this.config.maxSeconds * 1000) {
+    if (
+      this.startedAt
+      && typeof this.config.maxSeconds === 'number'
+      && Number.isFinite(this.config.maxSeconds)
+      && Date.now() - this.startedAt > this.config.maxSeconds * 1000
+    ) {
       return `task exceeded ${this.config.maxSeconds}s wall-clock budget`
     }
     return null
@@ -1640,7 +1881,7 @@ export class VulfinderService {
     return this.status()
   }
 
-  async resume() {
+  async resume({ hint = null } = {}) {
     if (this.controlOnly) throw new Error('control-only task handle cannot resume a scheduler')
     if (this.ownedElsewhere) throw new Error(`task ${this.store.taskId} is owned by another live process`)
     if (this.doing) throw new Error('cannot resume task while its scheduler is running; pause it first')
@@ -1654,14 +1895,46 @@ export class VulfinderService {
       if (!RESUMABLE.has(status)) {
         throw new Error(`cannot resume task in status ${status}`)
       }
-      await this.store.patchTask({ status: 'running', reason: null })
+      const reopening = FINISHED.has(status) || Boolean(this.store.state.goalMet)
+      this.lastPlannerContext = null
+      this.hostSlotBlocked = false
+      if (reopening && (this.store.state.goalMet || this.store.state.goals.some((goal) => goal.status === 'met'))) {
+        await this.store.append({ type: 'goal_reopened', payload: { from: status } })
+      }
+      if (reopening && ['ready', 'building'].includes(this.store.state.environment?.status)) {
+        this.dockerUsed = false
+        this.dockerOwners.clear()
+        await updateEnvironment(this.store, {
+          status: 'idle',
+          endpoints: [],
+          containers: [],
+          notes: 'Previous Docker environment was torn down when the task ended; call build_environment if a live target is needed again.',
+          blocker: null,
+        })
+      }
+      const cleanHint = typeof hint === 'string' ? hint.trim() : ''
+      if (cleanHint) {
+        await this.store.append({ type: 'hint', payload: { text: cleanHint } })
+        await this.store.append({ type: 'milestone', payload: { kind: 'hint', text: cleanHint } })
+      }
+      await this.store.patchTask({
+        status: 'running',
+        reason: null,
+        terminationStatus: null,
+        terminationError: null,
+      })
       changed = true
       for (const key of [...this.notified]) {
-        if (key.startsWith(`fail:${this.store.taskId}:`)) {
+        if (key.startsWith(`fail:${this.store.taskId}:`) || key === `complete:${this.store.taskId}`) {
           this.notified.delete(key)
         }
       }
-      await this.store.append({ type: 'milestone', payload: { kind: 'resumed' } })
+      await this.store.append({
+        type: 'milestone',
+        payload: reopening
+          ? { kind: 'reopened', detail: `reopened from ${status}` }
+          : { kind: 'resumed' },
+      })
       await this.begin()
     } catch (error) {
       if (!this.doing) {
@@ -1776,6 +2049,8 @@ export class VulfinderService {
       taskId: state.taskId,
       title: summarizeTaskTitle(state.title, state.goal),
       status: state.status,
+      terminationStatus: state.terminationStatus ?? null,
+      terminationError: state.terminationError ?? null,
       reason: state.reason,
       goal: state.goal,
       goalMet: state.goalMet,
@@ -1791,6 +2066,7 @@ export class VulfinderService {
       usage: state.usage,
       model: state.model,
       roleModels: normalizeRoleModels(state.roleModels),
+      verifyMinScore: typeof state.verifyMinScore === 'number' ? state.verifyMinScore : DEFAULT_VERIFY_MIN_SCORE,
       updatedAt: state.updatedAt,
     }
   }
@@ -1837,6 +2113,8 @@ export function dashboardFromState(state, activeAgents = [], workerLimit = undef
     taskId: state.taskId,
     title: summarizeTaskTitle(state.title, state.goal),
     status: state.status,
+    terminationStatus: state.terminationStatus ?? null,
+    terminationError: state.terminationError ?? null,
     reason: state.reason ?? null,
     goal: state.goal,
     taskDir: state.taskDir ?? null,
@@ -1847,6 +2125,7 @@ export function dashboardFromState(state, activeAgents = [], workerLimit = undef
     workerLimit: workerLimit !== undefined ? workerLimit : normalizeWorkerLimit(state.workerLimit),
     workerQueueDepth: queueDepth,
     roleModels: normalizeRoleModels(state.roleModels),
+    verifyMinScore: typeof state.verifyMinScore === 'number' ? state.verifyMinScore : DEFAULT_VERIFY_MIN_SCORE,
     activeAgents,
     stats: state.stats,
     usage: state.usage,
@@ -1877,6 +2156,7 @@ export function dashboardFromState(state, activeAgents = [], workerLimit = undef
       status: finding.status,
       severity: finding.severity ?? null,
       rating: finding.rating ?? null,
+      estimate: finding.estimate ?? null,
       verification: finding.verification ?? { status: 'unverified' },
       evidenceIds: finding.evidenceIds ?? [],
       intentId: finding.intentId ?? null,

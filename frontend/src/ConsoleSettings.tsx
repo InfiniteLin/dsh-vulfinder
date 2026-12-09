@@ -1,14 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
-import { CheckCheck, Cpu, FolderOpen, Layers3, Settings2, SquareActivity, Copy, X } from "lucide-react";
+import { CheckCheck, Cpu, FolderOpen, Layers3, Settings2, ShieldCheck, SquareActivity, Copy, X } from "lucide-react";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { WorkerSettingsPanel } from "./WorkerSettingsPanel";
 import { RoleModelSettingsPanel } from "./RoleModelSettingsPanel";
+import { VerifyThresholdSettingsPanel, formatVerifyThreshold } from "./VerifyThresholdSettingsPanel";
 import type { DataSource, Snapshot } from "./types";
 
 const tabs = [
   { key: "storage", label: "存储", Icon: FolderOpen },
   { key: "workers", label: "并发", Icon: Layers3 },
   { key: "models", label: "模型", Icon: Cpu },
+  { key: "verify", label: "复核", Icon: ShieldCheck },
   { key: "task", label: "任务", Icon: SquareActivity },
 ] as const;
 
@@ -24,6 +26,7 @@ function TaskInfo({ task }: { task: Snapshot | null }) {
   if (!task) return <p className="vf-settings-hint">选中任务后可查看运行数据和复制快照。</p>;
   const stats = [
     ["Worker 上限", task.workerLimit === null ? "不设上限" : task.workerLimit ?? "—"],
+    ["复核阈值", formatVerifyThreshold(task.verifyMinScore)],
     ["排队 Worker", task.workerQueueDepth ?? 0],
     ["模型调用", task.usage?.calls ?? 0],
     ["工具调用", Number(task.stats?.toolCalls ?? 0)],
@@ -89,6 +92,7 @@ export function ConsoleSettings({ id, source, taskId, task, onSaved, onClose }: 
     <StorageSettingsPanel source={source} artifactDir={task?.artifactDir} onSaved={onSaved} />,
     <WorkerSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
     <RoleModelSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
+    <VerifyThresholdSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
     <TaskInfo key={taskId} task={task} />,
   ];
 

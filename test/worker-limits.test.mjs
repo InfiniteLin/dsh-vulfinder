@@ -16,7 +16,7 @@ import { createVulfinderHttpHandler } from '../src/http.mjs'
 
 async function rootFor(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-worker-limit-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }))
   return root
 }
 async function until(predicate) {

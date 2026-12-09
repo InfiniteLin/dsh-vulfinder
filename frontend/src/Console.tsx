@@ -6,6 +6,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { DeleteTaskDialog } from "./DeleteTaskDialog";
 import {
   Activity,
   ArrowUpRight,
@@ -42,13 +43,14 @@ import type {
   GraphNode,
   Finding,
   Intent,
+  ReportKind,
   Snapshot,
   TaskSummary,
 } from "./types";
 import { buildGraph, traceNodes, NODE_WIDTH, NODE_HEIGHT } from "./graph";
 import { ConsoleSettings } from "./ConsoleSettings";
 import { TaskSwitcher } from "./TaskSwitcher";
-import { FindingReportPanel } from "./FindingReportPanel";
+import { FindingReportPanel, hasSettledVerification } from "./FindingReportPanel";
 import { FindingRating } from "./FindingRating";
 
 export const statusLabels: Record<string, string> = {
@@ -69,6 +71,7 @@ export const statusLabels: Record<string, string> = {
   suspected: "待验证",
   confirmed: "已确认",
   rejected: "未通过",
+  skipped: "低价值·未复核",
   observed: "已观测",
   inferred: "推断",
   active: "可用",
@@ -120,7 +123,15 @@ function useData(source: DataSource, visible: boolean) {
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
   const [synced, setSynced] = useState<string>();
+  const removed = useRef(new Set<string>());
   const refresh = useCallback(() => setReload((n) => n + 1), []);
+  const forgetTask = (id: string) => {
+    removed.current.add(id);
+    setTasks(current => current.filter(task => task.taskId !== id));
+    setTaskId(current => current === id ? tasks.find(task => task.taskId !== id)?.taskId ?? "" : current);
+    setSnapshot(current => current?.taskId === id ? null : current);
+    refresh();
+  };
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
@@ -128,7 +139,7 @@ function useData(source: DataSource, visible: boolean) {
     const controller = new AbortController();
     const run = async () => {
       try {
-        const next = await source.tasks(controller.signal);
+        const next = (await source.tasks(controller.signal)).filter(task => !removed.current.has(task.taskId));
         if (cancelled) return;
         setTasks(next);
         setTaskId((current) =>
@@ -169,7 +180,7 @@ function useData(source: DataSource, visible: boolean) {
     const run = async () => {
       try {
         const next = await source.state(taskId, controller.signal);
-        if (cancelled) return;
+        if (cancelled || removed.current.has(taskId)) return;
         setSnapshot(next);
         setSynced(new Date().toISOString());
         setStateError("");
@@ -198,6 +209,7 @@ function useData(source: DataSource, visible: boolean) {
     loading,
     refresh,
     synced,
+    forgetTask,
   };
 }
 
@@ -555,12 +567,16 @@ function Detail({
   onClose,
   onSelect,
   onReport,
+  onVerify,
+  verifyingId,
 }: {
   snapshot: Snapshot;
   nodeId: string;
   onClose: () => void;
   onSelect: (id: string) => void;
-  onReport: (id: string) => void;
+  onReport: (id: string, kind?: ReportKind) => void;
+  onVerify: (id: string) => void;
+  verifyingId: string | null;
 }) {
   const { nodes, edges } = buildGraph(snapshot);
   const node = nodes.find((n) => n.id === nodeId);
@@ -593,6 +609,9 @@ function Detail({
       <div className="vf-detail-meta">
         <Badge status={node.status} />
         {finding && <FindingRating finding={finding} />}
+        {finding?.report?.impactCategory && (
+          <span className="vf-impact-category">{finding.report.impactCategory}</span>
+        )}
         <code>{short(node.id)}</code>
       </div>
       {intent && (
@@ -648,9 +667,40 @@ function Detail({
       )}
       {finding && (
         <div className="vf-support-facts">
-          <button className="vf-text-button" onClick={() => onReport(finding.id)}>
-            <FileCheck2 size={13} /> 查看漏洞报告
-          </button>
+          {finding.verification?.status === "rejected" && finding.verification.notes && (
+            <p className="vf-verification-summary is-rejected">
+              <b>未通过理由：</b>{finding.verification.notes}
+            </p>
+          )}
+          {finding.verification?.status === "skipped" && finding.verification.notes && (
+            <p className="vf-verification-summary">
+              <b>已跳过复核：</b>{finding.verification.notes}
+            </p>
+          )}
+          <div className="vf-finding-actions">
+            <button className="vf-text-button vf-report-entry" onClick={() => onReport(finding.id, "vulnerability")}>
+              <FileCheck2 size={13} /> 查看漏洞报告
+            </button>
+            {hasSettledVerification(finding) && (
+              <button className="vf-text-button vf-report-entry" onClick={() => onReport(finding.id, "verification")}>
+                <Shield size={13} /> 查看验证报告
+              </button>
+            )}
+            {finding.verification?.status === "skipped" && (
+              <button
+                className="vf-text-button vf-report-entry"
+                disabled={snapshot.status !== "running" || verifyingId === finding.id}
+                title={snapshot.status === "running" ? "忽略低价值阈值，立即派发 Verifier 复测" : "仅运行中的任务可发起复核"}
+                onClick={() => onVerify(finding.id)}
+              >
+                {verifyingId === finding.id ? <LoaderCircle size={12} className="vf-spin" /> : <Shield size={13} />}
+                {verifyingId === finding.id ? "派发中…" : "仍要复核"}
+              </button>
+            )}
+            {finding.verification?.status === "verifying" && (
+              <span className="vf-muted"><LoaderCircle size={11} className="vf-spin" /> Verifier 复测中…</span>
+            )}
+          </div>
           <div className="vf-section-heading">
             支撑事实 <span>{finding.factIds?.length ?? 0} 条</span>
           </div>
@@ -725,6 +775,7 @@ export function Console({
     loading,
     refresh,
     synced,
+    forgetTask,
   } = useData(source, visible);
   const [tab, setTab] = useState("chain");
   const [sessionsVisited, setSessionsVisited] = useState(false);
@@ -735,25 +786,63 @@ export function Console({
   const [settings, setSettings] = useState(false);
   const settingsId = useId();
   const settingsButton = useRef<HTMLButtonElement>(null);
-  const [reportId, setReportId] = useState<string | null>(null);
+  const [reportView, setReportView] = useState<{ id: string; kind: ReportKind } | null>(null);
+  const openReport = (id: string, kind: ReportKind = "vulnerability") => setReportView({ id, kind });
   const [theme, setTheme] = useState("light");
   const [terminating, setTerminating] = useState(false);
   const terminationBusy = useRef(false);
   const [terminationFeedback, setTerminationFeedback] = useState<{ taskId: string; error?: string; message?: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TaskSummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const deleteBusy = useRef(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [verifyFeedback, setVerifyFeedback] = useState<{ taskId: string; error?: string } | null>(null);
+  const requestVerify = async (findingId: string) => {
+    if (!s || s.status !== "running" || verifyingId) return;
+    setVerifyingId(findingId);
+    setVerifyFeedback(null);
+    try {
+      await source.verifyFinding(taskId, findingId);
+      refresh();
+    } catch (e) {
+      setVerifyFeedback({ taskId, error: (e as Error).message });
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+  const requestDelete = (task: TaskSummary) => { setDeleteError(""); setDeleteTarget(task); };
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleteBusy.current || terminationBusy.current) return;
+    const id = deleteTarget.taskId;
+    deleteBusy.current = true;
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      const result = await source.deleteTask(id);
+      if (result.taskId !== id || !result.deleted) throw new Error("尚未确认任务已删除，请重试。");
+      forgetTask(id);
+      setDeleteTarget(null);
+    } catch (error) { setDeleteError((error as Error).message); refresh(); }
+    finally { deleteBusy.current = false; setDeleting(false); }
+  };
   useEffect(() => {
     setSelected(null);
-    setReportId(null);
+    setReportView(null);
     setQuery("");
     setFilter("all");
     setTerminationFeedback(null);
+    setVerifyFeedback(null);
   }, [taskId]);
   const select = (id: string) => {
     setSelected((current) => (current === id ? null : id));
   };
   const active = s?.intents.filter((i) => i.status === "running").length ?? 0;
-  const reportFinding = s?.findings.find(f => f.id === reportId);
+  const reportFinding = s?.findings.find(f => f.id === reportView?.id);
+  const terminationError = terminationFeedback?.taskId === taskId ? terminationFeedback.error || s?.terminationError : s?.terminationError;
+  const terminationComplete = s?.status === "done" || (s?.status === "cancelled" && s.terminationStatus === "complete" && !terminationError);
   const terminate = async () => {
-    if (!s || terminationBusy.current || s.status === "done" || (s.status === "cancelled" && !terminationFeedback?.error)) return;
+    if (!s || terminationBusy.current || deleteBusy.current || terminationComplete) return;
     terminationBusy.current = true;
     setTerminating(true);
     setTerminationFeedback(null);
@@ -836,20 +925,20 @@ export function Console({
       </header>
       <div className="vf-body">
         <section className="vf-task">
-          <TaskSwitcher tasks={tasks} taskId={taskId} onChange={setTaskId} disabled={terminating}
+          <TaskSwitcher tasks={tasks} taskId={taskId} onChange={setTaskId} onDelete={requestDelete} disabled={terminating || deleting}
             renderStatus={(status) => <Badge status={status} />} />
           <button className="vf-terminate-button" aria-label="终止任务"
             title="终止当前任务及其所有 Agent 会话，保留会话记录和任务产物"
-            disabled={!s || terminating || ["done", "cancelled"].includes(s.status)}
+            disabled={!s || terminating || deleting || terminationComplete}
             onClick={terminate}>
             {terminating ? <LoaderCircle size={13} className="vf-spin" /> : <Square size={12} />}
-            {terminating ? "终止中" : s?.status === "cancelled" ? "已终止" : "终止"}
+            {terminating ? "终止中" : terminationComplete && s?.status === "cancelled" ? "已终止" : terminationError ? "重试终止" : "终止"}
           </button>
         </section>
         {terminating && <p className="vf-termination-feedback" role="status">正在终止任务及所有 Agent 会话…</p>}
-        {terminationFeedback?.taskId === taskId && (terminationFeedback.error
-          ? <div className="vf-alert" role="alert"><Unplug size={14} /><span><b>任务未能全部终止</b>{terminationFeedback.error}</span><button onClick={terminate} disabled={terminating}>重试终止</button></div>
-          : <p className="vf-termination-feedback" role="status">{terminationFeedback.message}</p>)}
+        {terminationError && !terminating
+          ? <div className="vf-alert" role="alert"><Unplug size={14} /><span><b>任务未能全部终止</b>{terminationError}</span><button onClick={terminate} disabled={terminating || deleting}>重试终止</button></div>
+          : terminationFeedback?.taskId === taskId && terminationFeedback.message && <p className="vf-termination-feedback" role="status">{terminationFeedback.message}</p>}
         {error && (
           <div role="alert" className="vf-alert">
             <Unplug size={15} />
@@ -892,7 +981,7 @@ export function Console({
             <strong>
               {(s?.findings.length ?? 0).toString().padStart(2, "0")}
               <small>
-                {s?.findings.filter((f) => f.status === "confirmed" && f.severity !== "not_counted").length ??
+                {s?.findings.filter((f) => f.status === "confirmed" && f.severity !== "not_counted" && f.verification?.status !== "skipped").length ??
                   0}{" "}
                 已确认
               </small>
@@ -1102,48 +1191,84 @@ export function Console({
                     nodeId={selected}
                     onClose={() => setSelected(null)}
                     onSelect={setSelected}
-                    onReport={setReportId}
+                    onReport={openReport}
+                    onVerify={requestVerify}
+                    verifyingId={verifyingId}
                   />
                 )}
               </>
             )}
-            {tab === "findings" && (
-              <div className="vf-findings">
-                <div className="vf-list-heading">
-                  <span>记录发现，追溯证据</span>
-                  <span>{s.totals?.evidence ?? 0} 份证据</span>
-                </div>
-                {!s.findings.length && (
-                  <Empty
-                    title="尚无漏洞发现"
-                    detail="Worker 报告的发现将显示在这里，待验证与已确认状态分开标注。"
-                  />
-                )}
-                {s.findings.map((f) => (
-                  <article className="vf-finding-card" key={f.id}>
+            {tab === "findings" && (() => {
+              const activeFindings = s.findings.filter((f) => f.verification?.status !== "skipped");
+              const skippedFindings = s.findings.filter((f) => f.verification?.status === "skipped");
+              const renderFindingCard = (f: Finding) => {
+                const isSkipped = f.verification?.status === "skipped";
+                return (
+                  <article className={`vf-finding-card ${isSkipped ? "is-skipped" : ""}`} key={f.id}>
                     <div>
-                      <FindingRating finding={f} />
-                      <Badge status={f.status} />
+                      <span className="vf-finding-tags">
+                        <FindingRating finding={f} />
+                        {f.report?.impactCategory && (
+                          <span className="vf-impact-category">{f.report.impactCategory}</span>
+                        )}
+                      </span>
+                      <Badge status={isSkipped ? "skipped" : f.status} />
                     </div>
                     <h3>{f.title}</h3>
+                    {f.verification?.status === "rejected" && f.verification.notes && (
+                      <p className="vf-verification-summary is-rejected">
+                        <b>未通过理由：</b>{f.verification.notes}
+                      </p>
+                    )}
+                    {isSkipped && f.verification?.notes && (
+                      <p className="vf-verification-summary">
+                        <b>跳过说明：</b>{f.verification.notes}
+                      </p>
+                    )}
                     <p>
                       <FileCheck2 size={13} />
                       {f.evidenceIds?.length ?? 0} 份关联证据
                     </p>
-                    <button className="vf-text-button vf-report-entry" onClick={() => setReportId(f.id)}>
-                      <FileCheck2 size={13} /> 查看漏洞报告
-                      {f.report?.origin === 'worker' ? <small>Worker 撰写</small> : f.report?.origin === 'legacy-template' ? <small>历史模板草稿</small> : f.report?.missingFields.length ? <small>待补充 {f.report.missingFields.length} 项</small> : null}
-                    </button>
-                    <button
-                      className="vf-text-button"
-                      onClick={() => {
-                        setSelected(f.id);
-                        setTab("chain");
-                        setMode("graph");
-                      }}
-                    >
-                      在意图链中查看 <ArrowUpRight size={13} />
-                    </button>
+                    <div className="vf-finding-actions">
+                      <button className="vf-text-button vf-report-entry" onClick={() => openReport(f.id, "vulnerability")}>
+                        <FileCheck2 size={13} /> 查看漏洞报告
+                        {f.report?.origin === 'worker' ? <small>Worker 撰写</small> : f.report?.origin === 'legacy-template' ? <small>历史模板草稿</small> : f.report?.missingFields.length ? <small>待补充 {f.report.missingFields.length} 项</small> : null}
+                      </button>
+                      {hasSettledVerification(f) && (
+                        <button className="vf-text-button vf-report-entry" onClick={() => openReport(f.id, "verification")}>
+                          <Shield size={13} /> 查看验证报告
+                          <small>
+                            {f.verification?.status === "verified" ? "含复现步骤" : f.verification?.status === "rejected" ? "含未通过理由" : "复测受阻"}
+                          </small>
+                        </button>
+                      )}
+                      {isSkipped && (
+                        <button
+                          className="vf-text-button vf-report-entry"
+                          disabled={s.status !== "running" || verifyingId === f.id}
+                          title={s.status === "running" ? "忽略低价值阈值，立即派发 Verifier 复测" : "仅运行中的任务可发起复核"}
+                          onClick={() => requestVerify(f.id)}
+                        >
+                          {verifyingId === f.id ? <LoaderCircle size={12} className="vf-spin" /> : <Shield size={13} />}
+                          {verifyingId === f.id ? "派发中…" : "仍要复核"}
+                        </button>
+                      )}
+                      {f.verification?.status === "verifying" && (
+                        <span className="vf-muted vf-verifying-pill">
+                          <LoaderCircle size={11} className="vf-spin" /> 复测评级中…
+                        </span>
+                      )}
+                      <button
+                        className="vf-text-button"
+                        onClick={() => {
+                          setSelected(f.id);
+                          setTab("chain");
+                          setMode("graph");
+                        }}
+                      >
+                        在意图链中查看 <ArrowUpRight size={13} />
+                      </button>
+                    </div>
                     <details>
                       <summary>证据索引</summary>
                       {f.evidenceIds?.map((id) => (
@@ -1154,9 +1279,45 @@ export function Console({
                       </p>
                     </details>
                   </article>
-                ))}
-              </div>
-            )}
+                );
+              };
+              return (
+                <div className="vf-findings">
+                  <div className="vf-list-heading">
+                    <span>记录发现，追溯证据</span>
+                    <span>{s.totals?.evidence ?? 0} 份证据</span>
+                  </div>
+                  {verifyFeedback?.taskId === taskId && verifyFeedback.error && (
+                    <div className="vf-alert" role="alert">
+                      <Unplug size={14} />
+                      <span><b>无法发起复核</b>{verifyFeedback.error}</span>
+                    </div>
+                  )}
+                  {!s.findings.length && (
+                    <Empty
+                      title="尚无漏洞发现"
+                      detail="Worker 报告的发现将显示在这里，待验证与已确认状态分开标注。"
+                    />
+                  )}
+                  {s.findings.length > 0 && !activeFindings.length && (
+                    <p className="vf-muted vf-skipped-empty-note">
+                      当前没有达到复核阈值的漏洞发现，以下 {skippedFindings.length} 条低价值条目已默认折叠。
+                    </p>
+                  )}
+                  {activeFindings.map(renderFindingCard)}
+                  {skippedFindings.length > 0 && (
+                    <details className="vf-skipped-group">
+                      <summary>
+                        低价值已跳过（{skippedFindings.length} 条 · 低于复核阈值）
+                      </summary>
+                      <div className="vf-skipped-list">
+                        {skippedFindings.map(renderFindingCard)}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              );
+            })()}
             {tab === "activity" && (
               <div className="vf-activity">
                 <div className="vf-list-heading">
@@ -1272,10 +1433,19 @@ export function Console({
           </>
         )}
       </div>
-      {reportFinding && (
-        <FindingReportPanel key={`${taskId}:${reportFinding.id}`} source={source} taskId={taskId}
-          finding={reportFinding} onClose={() => setReportId(null)} />
+      {reportFinding && reportView && (
+        <FindingReportPanel
+          key={`${taskId}:${reportFinding.id}`}
+          source={source}
+          taskId={taskId}
+          finding={reportFinding}
+          kind={reportView.kind}
+          onChangeKind={(nextKind) => setReportView({ id: reportFinding.id, kind: nextKind })}
+          onClose={() => setReportView(null)}
+        />
       )}
+      {deleteTarget && <DeleteTaskDialog task={deleteTarget} busy={deleting} error={deleteError} onConfirm={confirmDelete}
+        onClose={() => { if (!deleteBusy.current) setDeleteTarget(null); }} />}
       <footer className="vf-footer">
         <span>
           <span className={`vf-live-dot ${error ? "offline" : ""}`} />

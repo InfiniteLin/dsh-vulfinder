@@ -141,6 +141,31 @@ function roleTool(spec, role, { getSubagents, workerPreset, verifierPreset, buil
         }
         value = { ...value, queued }
       }
+      if (
+        role === 'worker'
+        && spec.name === 'report_finding'
+        && value?.id
+        && !value?.error
+        && !value?.deduped
+        && typeof service.enqueueVerifier === 'function'
+        && service.store?.state?.status === 'running'
+      ) {
+        const verificationQueue = await service.enqueueVerifier({
+          findingId: value.id,
+          preset: verifierPreset,
+          auto: true,
+          signal: exec?.signal ?? null,
+        })
+        value = {
+          ...value,
+          verification: {
+            ...(value.verification ?? {}),
+            status: verificationQueue.status ?? 'verifying',
+            queued: Boolean(verificationQueue.queued),
+            ...(verificationQueue.skipped ? { skipped: true } : {}),
+          },
+        }
+      }
       // DSH validates every tool result against the object schema below. Keep
       // future array/scalar tools from breaking the role surface silently.
       return isPlainObject(value) ? value : { result: value ?? null }

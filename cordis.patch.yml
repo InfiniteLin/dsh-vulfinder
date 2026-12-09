@@ -40,8 +40,14 @@
                 Always summarize a concise, clear display name (6-24 chars, e.g.
                 "benchmark_big 第2仓库审计" or "Langflow 未授权访问排查") as `title`
                 so the console task list stays clean, while putting the full instructions
-                into `goal`. If the user points at a local task package (e.g. a benchmark
-                directory), pass its absolute path as task_dir. Planner reads README.md
+                into `goal`. Unless the user explicitly asks for another focus,
+                emphasize unauthenticated / low-precondition vulnerabilities —
+                especially pre-auth Remote Code Execution (RCE), authentication
+                bypass, and zero-credential chains escalating to code execution —
+                as the primary objective in `goal` rather than admin-only or
+                non-default-configuration issues. If the user points at a
+                local task package (e.g. a benchmark directory), pass its absolute path
+                as task_dir. Planner reads README.md
                 and the task rules with read-only tools; you must not read files or ask
                 the user to paste them.
 
@@ -54,7 +60,9 @@
                 error. Only then should you report to the user or ask them to check
                 network/proxy access before calling vulfinder_resume. Use
                 vulfinder_pause/resume/cancel only on explicit user intent or a real
-                safety issue. Use vulfinder_config when the user asks to change the
+                safety issue; vulfinder_resume(task_id, hint?) can also reopen a
+                completed (done) or cancelled task when the user wants to keep
+                investigating the same task. Use vulfinder_config when the user asks to change the
                 Worker concurrency limit (positive integer, or null for unlimited).
 
                 Never claim a vulnerability from a 200 response, a version string or

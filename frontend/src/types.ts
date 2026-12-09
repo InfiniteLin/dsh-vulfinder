@@ -24,12 +24,23 @@ export interface Finding {
   status: string;
   severity?: string | null;
   rating?: { score: number; vector: string } | { exclusion: string } | null;
-  verification?: { status: 'unverified' | 'verifying' | 'verified' | 'rejected' | 'inconclusive'; notes?: string | null; verifiedAt?: string | null };
+  estimate?: { score: number; vector: string } | null;
+  verification?: {
+    status: 'unverified' | 'verifying' | 'verified' | 'rejected' | 'inconclusive' | 'skipped';
+    notes?: string | null;
+    repro?: string | null;
+    evidenceIds?: string[];
+    threshold?: number | null;
+    skippedAt?: string | null;
+    verifiedAt?: string | null;
+  };
   evidenceIds?: string[];
   intentId?: string | null;
   factIds?: string[];
   report?: {
     path: string;
+    verificationReportPath?: string | null;
+    impactCategory?: string | null;
     format: string;
     kind: string;
     origin?: 'verifier' | 'worker' | 'draft' | 'legacy-template';
@@ -37,6 +48,7 @@ export interface Finding {
     missingFields: string[];
   };
 }
+export type ReportKind = "vulnerability" | "verification";
 export interface Edge {
   src?: string;
   dst?: string;
@@ -50,6 +62,8 @@ export interface TaskSummary {
   goal: string;
   status: string;
   active?: boolean;
+  terminationStatus?: 'stopping' | 'failed' | 'complete' | null;
+  terminationError?: string | null;
   updatedAt?: string;
   artifactDir?: string;
 }
@@ -81,6 +95,7 @@ export interface Snapshot extends TaskSummary {
   workerLimit?: number | null;
   workerQueueDepth?: number;
   roleModels?: RoleModels;
+  verifyMinScore?: number;
   activeAgents?: {
     key: string;
     role: string;
@@ -123,14 +138,19 @@ export interface DataSource {
   settings(signal?: AbortSignal): Promise<StorageSettings>;
   saveSettings(storageDir: string): Promise<StorageSettings>;
   report(taskId: string, findingId: string, signal?: AbortSignal): Promise<string>;
+  verificationReport(taskId: string, findingId: string, signal?: AbortSignal): Promise<string>;
   cancel(taskId: string): Promise<{ taskId: string; status: string }>;
+  deleteTask(taskId: string): Promise<{ taskId: string; deleted: boolean; trashDir?: string }>;
   configureWorkers(taskId: string | null, workerLimit: number | null): Promise<{ workerLimit: number | null; defaultWorkerLimit: number | null; appliedToTask: boolean }>;
   models(signal?: AbortSignal): Promise<HostModelsCatalog>;
   configureRoleModels(taskId: string | null, roleModels: RoleModels): Promise<{ roleModels: RoleModels; defaultRoleModels: RoleModels; appliedToTask: boolean }>;
+  configureVerifyThreshold(taskId: string | null, verifyMinScore: number): Promise<{ verifyMinScore: number; defaultVerifyMinScore?: number; appliedToTask: boolean }>;
+  verifyFinding(taskId: string, findingId: string): Promise<{ findingId: string; status: string; queued?: boolean }>;
 }
 export interface StorageSettings {
   defaultWorkerLimit: number | null;
   defaultRoleModels?: RoleModels;
+  defaultVerifyMinScore?: number;
   storageDir: string;
   tasksDir: string;
   defaultDir: string;

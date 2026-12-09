@@ -141,8 +141,11 @@ export const demoSnapshot: Snapshot = {
   stats: { agentRuns: 4, toolCalls: 27 },
 };
 const cancelledDemoTasks = new Set<string>();
+const deletedDemoTasks = new Set<string>();
 const demoWorkerLimits = new Map<string, number | null>();
 const demoRoleModelsByTask = new Map<string, RoleModels>();
+const demoVerifyMinScoreByTask = new Map<string, number>();
+const demoForcedVerifications = new Set<string>();
 const demoModelsCatalog: HostModelsCatalog = {
   available: true,
   defaultModel: "deepseek/deepseek-chat",
@@ -154,9 +157,16 @@ const demoModelsCatalog: HostModelsCatalog = {
 function scenario(id: string): Snapshot {
   const base = baseScenario(id);
   const withLimit = demoWorkerLimits.has(id) ? { ...base, workerLimit: demoWorkerLimits.get(id)! } : base;
-  const snapshot = demoRoleModelsByTask.has(id) ? { ...withLimit, roleModels: demoRoleModelsByTask.get(id)! } : withLimit;
+  const withModels = demoRoleModelsByTask.has(id) ? { ...withLimit, roleModels: demoRoleModelsByTask.get(id)! } : withLimit;
+  const withThreshold = { ...withModels, verifyMinScore: demoVerifyMinScoreByTask.get(id) ?? demoSettings.defaultVerifyMinScore ?? 4.0 };
+  const snapshot = {
+    ...withThreshold,
+    findings: withThreshold.findings.map(f => demoForcedVerifications.has(`${id}:${f.id}`)
+      ? { ...f, verification: { ...(f.verification ?? {}), status: "verifying" as const } }
+      : f),
+  };
   if (!cancelledDemoTasks.has(id)) return snapshot;
-  return { ...snapshot, status: "cancelled", active: false, reason: "cancelled_by_user", activeAgents: [], workerQueueDepth: 0,
+  return { ...snapshot, status: "cancelled", terminationStatus: "complete", active: false, reason: "cancelled_by_user", activeAgents: [], workerQueueDepth: 0,
     intents: snapshot.intents.map(intent => ["pending", "running"].includes(intent.status) ? { ...intent, status: "cancelled" } : intent) };
 }
 function baseScenario(id: string): Snapshot {
@@ -205,6 +215,7 @@ function baseScenario(id: string): Snapshot {
 let demoSettings: StorageSettings = {
   defaultWorkerLimit: 3,
   defaultRoleModels: { planner: null, worker: null, verifier: null, builder: null },
+  defaultVerifyMinScore: 4.0,
   storageDir: "D:\\Vulfinder",
   tasksDir: "D:\\Vulfinder\\tasks",
   defaultDir: "D:\\Vulfinder",
@@ -222,6 +233,15 @@ export const demoSource: DataSource = {
     if (taskId) demoRoleModelsByTask.set(taskId, next);
     return { roleModels: next, defaultRoleModels: next, appliedToTask: Boolean(taskId) };
   },
+  async configureVerifyThreshold(taskId, verifyMinScore) {
+    demoSettings = { ...demoSettings, defaultVerifyMinScore: verifyMinScore };
+    if (taskId) demoVerifyMinScoreByTask.set(taskId, verifyMinScore);
+    return { verifyMinScore, defaultVerifyMinScore: verifyMinScore, appliedToTask: Boolean(taskId) };
+  },
+  async verifyFinding(taskId, findingId) {
+    demoForcedVerifications.add(`${taskId}:${findingId}`);
+    return { findingId, status: "verifying", queued: false };
+  },
   async configureWorkers(taskId, workerLimit) {
     demoSettings = { ...demoSettings, defaultWorkerLimit: workerLimit };
     if (taskId) demoWorkerLimits.set(taskId, workerLimit);
@@ -232,10 +252,19 @@ export const demoSource: DataSource = {
     if (current.status !== "done") cancelledDemoTasks.add(taskId);
     return { taskId, status: scenario(taskId).status };
   },
+  async deleteTask(taskId) {
+    deletedDemoTasks.add(taskId);
+    return { taskId, deleted: true };
+  },
   async report(taskId, findingId) {
     const finding = scenario(taskId).findings.find(f => f.id === findingId);
     if (!finding) throw new Error("未找到漏洞发现");
-    return `# 漏洞报告\n\n> 演示数据 · 此报告不对应真实漏洞，不保存到磁盘。\n\n## 漏洞名称\n\n${finding.title}\n\n## 影响版本范围\n\n待补充\n\n## 利用前置条件\n\n待补充\n\n## 使用效果\n\n待补充\n\n## 漏洞成因\n\n待补充\n\n## PoC绝对路径\n\n待补充\n`;
+    return `# 漏洞报告\n\n> 演示数据 · 此报告不对应真实漏洞，不保存到磁盘。\n\n## 漏洞名称\n\n${finding.title}\n\n## 危害分类\n\n身份认证绕过 / 会话管理缺陷\n\n## 影响版本范围\n\n待补充\n\n## 利用前置条件\n\n待补充\n\n## 使用效果\n\n待补充\n\n## 漏洞成因\n\n待补充\n\n## PoC绝对路径\n\n待补充\n`;
+  },
+  async verificationReport(taskId, findingId) {
+    const finding = scenario(taskId).findings.find(f => f.id === findingId);
+    if (!finding) throw new Error("未找到漏洞发现");
+    return `# 验证报告\n\n> 演示数据 · 尚未执行真实 Verifier 复测。\n\n## 候选漏洞\n\n${finding.title}\n\n## 复测结论\n\n待复测\n`;
   },
   async tasks() {
     return [
@@ -243,7 +272,7 @@ export const demoSource: DataSource = {
       "demo-paused",
       "demo-complete",
       "demo-empty",
-    ].map((id) => {
+    ].filter(id => !deletedDemoTasks.has(id)).map((id) => {
       const s = scenario(id);
       return { taskId: id, goal: s.goal, status: s.status, active: true };
     });
@@ -288,6 +317,29 @@ export const liveSource: DataSource = {
     }
     return body;
   },
+  async configureVerifyThreshold(taskId, verifyMinScore) {
+    const response = await fetch("/vulfinder/api/verify-threshold", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...(taskId ? { taskId } : {}), verifyMinScore, saveDefault: true }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!body || typeof body.verifyMinScore !== "number") {
+      throw new Error("Harness 尚未加载新版复核阈值配置接口，请重启后再保存。");
+    }
+    return body;
+  },
+  async verifyFinding(taskId, findingId) {
+    const response = await fetch("/vulfinder/api/verify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskId, findingId }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    return body;
+  },
   async configureWorkers(taskId, workerLimit) {
     const response = await fetch("/vulfinder/api/config", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -308,9 +360,26 @@ export const liveSource: DataSource = {
     if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
   },
+  async deleteTask(taskId) {
+    const response = await fetch("/vulfinder/api/delete", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ taskId }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    return body;
+  },
   async report(taskId, findingId, signal) {
     const query = new URLSearchParams({ taskId, findingId });
     const response = await fetch(`/vulfinder/api/report?${query}`, { signal, cache: "no-store" });
+    if (!response.ok) {
+      const body = await response.json();
+      throw new Error(body.error || `HTTP ${response.status}`);
+    }
+    return response.text();
+  },
+  async verificationReport(taskId, findingId, signal) {
+    const query = new URLSearchParams({ taskId, findingId });
+    const response = await fetch(`/vulfinder/api/verification-report?${query}`, { signal, cache: "no-store" });
     if (!response.ok) {
       const body = await response.json();
       throw new Error(body.error || `HTTP ${response.status}`);

@@ -1,7 +1,7 @@
 import { link, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { injectFindingRatingMarkdown } from './finding-rating.mjs'
+import { injectFindingRatingMarkdown, ratingExclusionLabels } from './finding-rating.mjs'
 import { ensureDir, isPlainObject, redactSecrets, resolveInside, sha256 } from './util.mjs'
 
 const TEXT_FIELDS = {
@@ -11,6 +11,7 @@ const TEXT_FIELDS = {
   cwe: 'Known CWE identifier, e.g. CWE-79; omit if undetermined',
   attack_vector: 'Attack vector and entry point',
   prerequisites: '利用前置条件（认证、权限、配置或依赖前提）',
+  impact_category: '危害分类（按实际危害归类，例如：RCE、权限提升、身份认证绕过、越权操作与账号接管、数据/配置篡改与破坏、敏感信息泄露、SSRF、拒绝服务等）',
   impact: '使用效果（实际可达到的安全影响）',
   root_cause: '漏洞成因（根因与源码位置）',
   poc_path: 'PoC绝对路径（通过 write_file 保存的 PoC 文件绝对路径）',
@@ -54,6 +55,7 @@ export function normalizeFindingReport(value) {
 
 export const REQUIRED_REPORT_SECTIONS = [
   '漏洞名称',
+  '危害分类',
   '影响版本范围',
   '利用前置条件',
   '使用效果',
@@ -66,9 +68,9 @@ export const REQUIRED_CVE_SECTIONS = REQUIRED_REPORT_SECTIONS
 export function reportMarkdownDescription(mode = 'optional') {
   const sections = REQUIRED_REPORT_SECTIONS.join('、')
   if (mode === 'verified') {
-    return `完整的漏洞报告 Markdown 正文（verdict="verified" 时必填，除非已存在 Agent 撰写的报告）。必须包含以下 6 个非空二级标题章节：${sections}。其中“PoC绝对路径”应填写通过 write_file 保存的 PoC 脚本绝对路径（取返回的 absolutePath）。`
+    return `完整的漏洞报告 Markdown 正文（verdict="verified" 时必填，除非已存在 Agent 撰写的报告）。必须包含以下 7 个非空二级标题章节：${sections}。其中“危害分类”按实际危害归类（如 RCE、权限提升、身份认证绕过、越权操作与账号接管、数据/配置篡改与破坏、敏感信息泄露、SSRF、拒绝服务等）；“PoC绝对路径”应填写通过 write_file 保存的 PoC 脚本绝对路径（取返回的 absolutePath）。`
   }
-  return `可选的漏洞报告 Markdown 正文（探索阶段 Worker 可省略，留待 Verifier 输出最终报告）。若提供，必须包含以下 6 个非空二级标题章节：${sections}。`
+  return `可选的漏洞报告 Markdown 正文（探索阶段 Worker 可省略，留待 Verifier 输出最终报告）。若提供，必须包含以下 7 个非空二级标题章节：${sections}。`
 }
 
 export function validateAgentReport(value) {
@@ -80,7 +82,7 @@ export function validateAgentReport(value) {
     : [])
   const match = (heading, section) => heading.text === section.toLowerCase() || heading.text.startsWith(`${section.toLowerCase()} /`)
   const missing = REQUIRED_REPORT_SECTIONS.filter(section => !headings.some(heading => match(heading, section)))
-  if (missing.length) throw new Error(`report_markdown is missing required sections: ${missing.join(', ')}. Include all 6 sections; use "待补充" for unknowns.`)
+  if (missing.length) throw new Error(`report_markdown is missing required sections: ${missing.join(', ')}. Include all 7 sections; use "待补充" for unknowns.`)
   const empty = REQUIRED_REPORT_SECTIONS.filter(section => {
     const position = headings.findIndex(heading => match(heading, section))
     return !lines.slice(headings[position].index + 1, headings[position + 1]?.index ?? lines.length)
@@ -95,9 +97,19 @@ export function reportPath(findingId) {
   return `artifacts/reports/${findingId}.md`
 }
 
+export function verificationReportPath(findingId) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(findingId)) throw new Error('invalid finding id')
+  return `artifacts/verifications/${findingId}.md`
+}
+
+export function hasVerificationReport(finding) {
+  return ['verified', 'rejected', 'inconclusive'].includes(finding?.verification?.status)
+}
+
 export function reportDescriptor(finding) {
   const report = finding.report ?? {}
   const missingFields = []
+  if (!report.impact_category) missingFields.push('危害分类')
   if (!report.affected_versions?.length) missingFields.push('影响版本范围')
   if (!report.prerequisites) missingFields.push('利用前置条件')
   if (!report.impact) missingFields.push('使用效果')
@@ -106,23 +118,41 @@ export function reportDescriptor(finding) {
   const verificationStatus = finding.verification?.status ?? 'unverified'
   if (finding.status !== 'confirmed' && verificationStatus !== 'verified') missingFields.push('影响验证')
   const origin = finding.reportOrigin ?? ((finding.reportMarkdown || finding.hasAgentReport) ? 'worker' : 'legacy-template')
-  return { path: reportPath(finding.id), format: 'markdown', kind: 'vulnerability-report', origin, verificationStatus, missingFields }
+  return {
+    path: reportPath(finding.id),
+    verificationReportPath: hasVerificationReport(finding) ? verificationReportPath(finding.id) : null,
+    impactCategory: report.impact_category ?? null,
+    format: 'markdown',
+    kind: 'vulnerability-report',
+    origin,
+    verificationStatus,
+    missingFields,
+  }
 }
 
 const text = value => value == null || value === '' ? '待补充' : String(value)
 
 export function renderFindingReport(state, finding, storeDir = null) {
   const r = finding.report ?? {}
-  const banner = finding.reportOrigin === 'draft'
-    ? '> 此文件为探索阶段根据已收集证据生成的初始草稿，等待独立复核（Verifier）验证并补全。未知信息保持待补充。'
-    : '> 此文件由系统根据历史记录补生成，并非 Agent 原始报告。未知信息保持待补充。'
+  const verStatus = finding.verification?.status ?? 'unverified'
+  const banner = verStatus === 'rejected'
+    ? '> 该候选发现经独立复核（Verifier）判定未通过，未通过理由详见验证报告。'
+    : verStatus === 'verified'
+      ? '> 该漏洞已经独立复核（Verifier）验证确认，复现步骤详见验证报告。'
+      : verStatus === 'skipped'
+        ? `> 该候选发现预估价值低于复核阈值${finding.estimate ? `（预估 CVSS ${finding.estimate.score.toFixed(1)}）` : ''}，未自动进行独立复核；报告内容为 Worker 探索阶段所得，未经验证。`
+        : finding.reportOrigin === 'draft'
+          ? '> 此文件为探索阶段根据已收集证据生成的初始草稿，等待独立复核（Verifier）验证并补全。未知信息保持待补充。'
+          : '> 此文件由系统根据历史记录补生成，并非 Agent 原始报告。未知信息保持待补充。'
   const verificationLabel = finding.verification?.status === 'verified'
     ? '已独立复核确认 / Independently verified'
     : finding.verification?.status === 'rejected'
       ? '独立复核未通过 / Rejected by independent verifier'
-      : finding.status === 'confirmed'
-        ? '已确认（Worker 报告；未独立复核） / Worker-reported confirmed; not independently reviewed'
-        : '待验证 / Suspected'
+      : finding.verification?.status === 'skipped'
+        ? '低价值·未复核 / Skipped: below verification threshold'
+        : finding.status === 'confirmed'
+          ? '已确认（Worker 报告；未独立复核） / Worker-reported confirmed; not independently reviewed'
+          : '待验证 / Suspected'
 
   const versionLines = []
   if (r.vendor || r.product) versionLines.push([r.vendor, r.product].filter(Boolean).join(' / '))
@@ -150,6 +180,7 @@ export function renderFindingReport(state, finding, storeDir = null) {
     '# 漏洞报告',
     `${banner}\n> 状态：${verificationLabel} · Finding ID: ${finding.id}`,
     `## 漏洞名称\n\n${text(finding.title)}`,
+    `## 危害分类\n\n${text(r.impact_category)}`,
     `## 影响版本范围\n\n${versionText}`,
     `## 利用前置条件\n\n${text(r.prerequisites)}`,
     `## 使用效果\n\n${effectText}`,
@@ -223,4 +254,108 @@ export async function readFindingReport(store, findingId) {
   if (!finding) throw Object.assign(new Error('finding not found'), { statusCode: 404 })
   await ensureFindingReport(store, finding)
   return readFile(resolveInside(store.dir, reportPath(finding.id)), 'utf8')
+}
+
+export function renderVerificationReport(state, finding, storeDir = null) {
+  const ver = finding.verification ?? {}
+  const verdict = ver.status ?? 'unverified'
+  const exclusionKey = finding.rating?.exclusion ?? null
+  const exclusionLabel = exclusionKey ? (ratingExclusionLabels[exclusionKey] ?? exclusionKey) : null
+  const verdictLabel = verdict === 'verified'
+    ? '验证通过（独立复现确认）'
+    : verdict === 'rejected'
+      ? `验证未通过${exclusionLabel ? `（${exclusionLabel}）` : ''}`
+      : '复测受阻（待补充前置条件）'
+  const stamp = ver.verifiedAt ? ` · 复测时间：${ver.verifiedAt}` : ''
+
+  const sections = [
+    '# 验证报告',
+    `> 复测结论：${verdictLabel} · Finding ID: ${finding.id}${stamp}`,
+    `## 候选漏洞\n\n${text(finding.title)}`,
+  ]
+
+  if (verdict === 'verified') {
+    sections.push(`## 复测结论\n\n${text(ver.notes)}`)
+    if (ver.assessment) {
+      sections.push(`## 利用前提与综合评价\n\n${ver.assessment}`)
+    }
+    sections.push(`## 复现步骤\n\n${text(ver.repro || finding.repro)}`)
+  } else if (verdict === 'rejected') {
+    sections.push(`## 未通过理由\n\n${text(ver.notes)}`)
+    if (ver.assessment) {
+      sections.push(`## 利用前提与综合评价\n\n${ver.assessment}`)
+    }
+    if (ver.repro) {
+      sections.push(`## 复测过程记录\n\n${ver.repro}`)
+    }
+  } else {
+    sections.push(`## 受阻原因\n\n${text(ver.notes)}`)
+    if (ver.assessment) {
+      sections.push(`## 利用前提与综合评价\n\n${ver.assessment}`)
+    }
+  }
+
+  const evidenceLines = []
+  if (finding.report?.poc_path) {
+    evidenceLines.push(`- PoC 脚本：\`${finding.report.poc_path}\``)
+  }
+  const evIds = ver.evidenceIds?.length ? ver.evidenceIds : []
+  for (const id of evIds) {
+    const ev = state?.evidence?.[id]
+    if (ev) {
+      const fullPath = storeDir && ev.path ? path.resolve(storeDir, ev.path) : (ev.path ?? '')
+      evidenceLines.push(`- \`${id}\`：${ev.summary || '复测证据'}${fullPath ? `（\`${fullPath}\`）` : ''}`)
+    } else {
+      evidenceLines.push(`- \`${id}\``)
+    }
+  }
+  if (evidenceLines.length > 0) {
+    sections.push(`## 验证证据\n\n${evidenceLines.join('\n')}`)
+  }
+
+  const body = redactSecrets(`${sections.join('\n\n')}\n`)
+  return injectFindingRatingMarkdown(body, finding)
+}
+
+export async function ensureVerificationReport(store, finding, { replace = false } = {}) {
+  if (!hasVerificationReport(finding)) return null
+  const relative = verificationReportPath(finding.id)
+  const absolute = resolveInside(store.dir, relative)
+  let exists = false
+  try {
+    if (!(await stat(absolute)).isFile()) throw new Error(`verification report path is not a file: ${relative}`)
+    exists = true
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  if (exists && !replace) return relative
+
+  const content = renderVerificationReport(store.state, finding, store.dir)
+  await ensureDir(path.dirname(absolute))
+  const temporary = `${absolute}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, content, { encoding: 'utf8', flag: 'wx' })
+    if (exists) {
+      await rename(temporary, absolute)
+    } else {
+      try {
+        await link(temporary, absolute)
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+      }
+    }
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error })
+  }
+  return relative
+}
+
+export async function readVerificationReport(store, findingId) {
+  const finding = Object.hasOwn(store.state.findings, findingId) ? store.state.findings[findingId] : null
+  if (!finding) throw Object.assign(new Error('finding not found'), { statusCode: 404 })
+  if (!hasVerificationReport(finding)) {
+    throw Object.assign(new Error('该发现尚未完成独立复测，暂无验证报告'), { statusCode: 404 })
+  }
+  await ensureVerificationReport(store, finding)
+  return readFile(resolveInside(store.dir, verificationReportPath(finding.id)), 'utf8')
 }

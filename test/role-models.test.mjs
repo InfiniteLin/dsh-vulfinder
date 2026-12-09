@@ -10,6 +10,8 @@ import { createVulfinderHttpHandler } from '../src/http.mjs'
 import { DshModelGateway, FakeModelGateway } from '../src/model.mjs'
 import { VulfinderService } from '../src/service.mjs'
 import { DshSubagentRuntime } from '../src/subagent.mjs'
+import { TaskStore } from '../src/store.mjs'
+import { addEvidence, addFinding, addIntent } from '../src/graph.mjs'
 
 test('normalizeRoleModels validates role keys and preserves defaults across StorageSettings writes', async (t) => {
   assert.deepEqual(normalizeRoleModels(null), {
@@ -150,4 +152,105 @@ test('DshSubagentRuntime and DshModelGateway apply per-role provider/model overr
     model: 'deepseek-chat',
     reasoningEffort: undefined,
   })
+})
+
+test('Planner-only Claude override does not propagate to its Worker, Verifier or Builder children', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-role-inheritance-'))
+  const store = await TaskStore.create(root, {
+    taskId: 'task-role-inheritance', goal: 'Keep role model routes independent',
+    roleModels: { planner: 'anthropic/claude-sonnet' },
+  })
+  let selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }
+  const calls = []
+  const subagents = { startActivation(request) {
+    // DSH merges explicit agentOptions over the delegating parent's route.
+    const options = { ...request.parent.options, ...request.agentOptions }
+    const child = { id: `child-${calls.length}`, options }
+    calls.push({ request, child })
+    return { childId: child.id, result: Promise.resolve({ text: 'fixture finished' }), async dispose() {} }
+  } }
+  const runtime = new DshSubagentRuntime({
+    subagents, parent: { id: 'main', options: { provider: 'deepseek', model: 'deepseek-chat' } },
+    getDefaultModel: () => selection,
+  })
+  const service = new VulfinderService({ store, runtime })
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }) })
+  await service.runAgent('planner', { prompt: 'Plan' })
+  const planner = calls[0].child
+  assert.equal(planner.options.provider, 'anthropic')
+  assert.equal(planner.options.model, 'claude-sonnet')
+  const { intent } = await addIntent(store, { summary: 'Explore one route' })
+  await service.runWorkerAsPlanner({ intentId: intent.id, parent: planner, subagents })
+  const evidence = await addEvidence(store, { summary: 'fixture evidence', content: 'fixture' })
+  const finding = await addFinding(store, { title: 'Candidate fixture finding', evidence_ids: [evidence.id] }, intent.id)
+  await service.runVerifierJob({ findingId: finding.id, parent: planner, subagents })
+  await service.runBuilderJob({ targetPath: '.', instructions: 'fixture only', parent: planner, subagents })
+  assert.equal(calls.length, 4)
+  for (const { request, child } of calls.slice(1)) {
+    assert.equal(request.parent.id, planner.id, 'preserve actual delegation lineage')
+    assert.deepEqual(request.agentOptions, selection, 'pass a complete host-default route instead of omitting options')
+    assert.equal(child.options.provider, 'deepseek')
+    assert.equal(child.options.model, 'deepseek-chat')
+  }
+
+  await service.setRoleModels({ planner: 'anthropic/claude-sonnet', worker: 'openai/worker-model' })
+  const explicit = (await addIntent(store, { summary: 'Use explicit Worker model' })).intent
+  await service.runWorkerAsPlanner({ intentId: explicit.id, parent: planner, subagents })
+  assert.deepEqual(calls.at(-1).request.agentOptions, { provider: 'openai', model: 'worker-model' })
+
+  await service.setRoleModels({ planner: 'anthropic/claude-sonnet' })
+  selection = { provider: 'deepseek-next', model: 'next-default', reasoningEffort: 'low' }
+  const follow = (await addIntent(store, { summary: 'Clear override and follow changed host default' })).intent
+  await service.runWorkerAsPlanner({ intentId: follow.id, parent: planner, subagents })
+  assert.deepEqual(calls.at(-1).request.agentOptions, selection)
+
+  await store.patchTask({ model: 'task-provider/task-base' })
+  const taskOverride = (await addIntent(store, { summary: 'Task-wide explicit model remains the fallback' })).intent
+  await service.runWorkerAsPlanner({ intentId: taskOverride.id, parent: planner, subagents })
+  assert.deepEqual(calls.at(-1).request.agentOptions, { provider: 'task-provider', model: 'task-base' })
+})
+
+test('default model selection clears inherited reasoning and bare model ids use the default provider', () => {
+  const runtime = new DshSubagentRuntime({
+    subagents: { startActivation() {} }, parent: { id: 'claude-planner' },
+    getDefaultModel: () => ({ provider: 'deepseek', model: 'default-model' }),
+  })
+  const options = runtime.prepareActivationRequest({ role: 'worker', prompt: 'Explore' }).request.agentOptions
+  assert.equal(options.provider, 'deepseek')
+  assert.equal(options.model, 'default-model')
+  assert.ok(Object.hasOwn(options, 'reasoningEffort'))
+  assert.equal(options.reasoningEffort, undefined)
+  assert.deepEqual(runtime.resolveModelOptions('some-model'), { provider: 'deepseek', model: 'some-model' })
+  runtime.getDefaultModel = () => null
+  assert.throws(() => runtime.resolveModelOptions(null), /默认模型/)
+  assert.deepEqual(runtime.resolveModelOptions('explicit/model'), { provider: 'explicit', model: 'model' })
+})
+
+test('persistent Planner rotates when its default route changes but keeps an explicit role override', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-default-rotation-'))
+  const store = await TaskStore.create(root, { taskId: 'task-default-rotation', goal: 'Track default model changes' })
+  let selection = { provider: 'deepseek', model: 'default-a', reasoningEffort: 'high' }
+  const opened = []
+  const runtime = new DshSubagentRuntime({ subagents: { startActivation() {} }, parent: {}, getDefaultModel: () => selection })
+  runtime.openSession = async request => {
+    opened.push(runtime.resolveModelOptions(request.model))
+    return { childId: `planner-${opened.length}`, reusable: true, closed: false, firstRound: {},
+      async send() { return {} }, async close() {} }
+  }
+  const service = new VulfinderService({ store, runtime })
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }) })
+  const args = { buildInitialPrompt: async () => 'initial', buildDeltaPrompt: () => 'delta', captureWatermark: () => ({}) }
+  await service.runPlannerSessionRound(args)
+  await service.runPlannerSessionRound(args)
+  assert.equal(opened.length, 1)
+  selection = { provider: 'deepseek', model: 'default-b', reasoningEffort: 'low' }
+  await service.runPlannerSessionRound(args)
+  assert.equal(opened.length, 2)
+  assert.deepEqual(opened.at(-1), selection)
+  await service.setRoleModels({ planner: 'anthropic/claude-sonnet' })
+  await service.runPlannerSessionRound(args)
+  selection = { provider: 'deepseek', model: 'default-c' }
+  await service.runPlannerSessionRound(args)
+  assert.equal(opened.length, 3, 'changing host default does not replace an explicitly pinned Planner')
+  assert.deepEqual(opened.at(-1), { provider: 'anthropic', model: 'claude-sonnet' })
 })

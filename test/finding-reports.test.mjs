@@ -7,7 +7,7 @@ import test from 'node:test'
 import { TaskStore } from '../src/store.mjs'
 import { ToolRuntime } from '../src/tools/runtime.mjs'
 import { addEvidence, addFact, addFinding } from '../src/graph.mjs'
-import { reportPath } from '../src/finding-reports.mjs'
+import { reportPath, verificationReportPath } from '../src/finding-reports.mjs'
 import { cvssSeverity, scoreCvss31 } from '../src/finding-rating.mjs'
 import { createVulfinderHttpHandler } from '../src/http.mjs'
 import { registerService, unregisterService } from '../src/registry.mjs'
@@ -85,7 +85,7 @@ test('Verifier scores an existing report, can exclude a known finding, and prese
   assert.equal(await readFile(file, 'utf8'), 'Human review notes')
 })
 
-test('each successful finding has its own 6-section vulnerability report containing verifiable details and PoC absolute path', async t => {
+test('each successful finding has its own 7-section vulnerability report containing impact category, verifiable details and PoC absolute path', async t => {
   const { store, runtime, evidence, fact } = await fixture(t)
   const pocFile = await runtime.execute('write_file', { path: 'pocs/fixture_idor.py', content: 'print("poc")\n' })
   assert.ok(path.isAbsolute(pocFile.absolutePath), 'write_file must return absolutePath for PoC scripts')
@@ -95,7 +95,7 @@ test('each successful finding has its own 6-section vulnerability report contain
     report: {
       vendor: 'Fixture Org', product: 'Fixture App', affected_versions: ['1.2.3'],
       component: 'GET /records/:id',
-      cwe: 'CWE-639', impact: 'Cross-account record disclosure', attack_vector: 'HTTP record identifier',
+      cwe: 'CWE-639', impact_category: '越权操作与账号接管', impact: 'Cross-account record disclosure', attack_vector: 'HTTP record identifier',
       prerequisites: 'Authenticated ordinary account', root_cause: 'Missing owner check in getRecord',
       poc_path: pocFile.absolutePath,
       expected_result: '403', actual_result: '200 with another account record', remediation: 'Enforce record ownership',
@@ -119,10 +119,12 @@ test('each successful finding has its own 6-section vulnerability report contain
   assert.equal(first.error, undefined)
   assert.notEqual(first.reportArtifact.path, second.reportArtifact.path)
   assert.deepEqual(first.reportArtifact.missingFields, [])
+  assert.ok(second.reportArtifact.missingFields.includes('危害分类'))
   assert.ok(second.reportArtifact.missingFields.includes('影响版本范围'))
   assert.ok(second.reportArtifact.missingFields.includes('PoC绝对路径'))
+  assert.equal(first.reportArtifact.impactCategory, '越权操作与账号接管')
   const body = await readFile(path.join(store.dir, first.reportArtifact.path), 'utf8')
-  for (const expected of ['## 漏洞名称', '## 影响版本范围', '## 利用前置条件', '## 使用效果', '## 漏洞成因', '## PoC绝对路径', 'Fixture App', '1.2.3', 'CWE-639', 'Sign in as account A', 'Cross-account record disclosure', pocFile.absolutePath, evidence.sha256, fact.id]) assert.ok(body.includes(expected), expected)
+  for (const expected of ['## 漏洞名称', '## 危害分类', '越权操作与账号接管', '## 影响版本范围', '## 利用前置条件', '## 使用效果', '## 漏洞成因', '## PoC绝对路径', 'Fixture App', '1.2.3', 'CWE-639', 'Sign in as account A', 'Cross-account record disclosure', pocFile.absolutePath, evidence.sha256, fact.id]) assert.ok(body.includes(expected), expected)
   assert.equal(first.reportArtifact.origin, 'worker')
   assert.equal(store.state.findings[first.id].intentId, 'intent-fixture')
   assert.equal(store.state.findings[first.id].reportMarkdown, redactSecrets(input.report_markdown))
@@ -155,7 +157,7 @@ test('invalid CVE metadata and report write failures do not persist a finding', 
 
 test('supplied report_markdown is strictly validated while omitting it creates a lightweight discovery draft', async t => {
   const { store, runtime, evidence } = await fixture(t)
-  const headingsOnly = ['漏洞名称', '影响版本范围', '利用前置条件', '使用效果', '漏洞成因', 'PoC绝对路径'].map(title => `## ${title}`).join('\n\n')
+  const headingsOnly = ['漏洞名称', '危害分类', '影响版本范围', '利用前置条件', '使用效果', '漏洞成因', 'PoC绝对路径'].map(title => `## ${title}`).join('\n\n')
   for (const [report_markdown, expected] of [[' ', /report_markdown is required/], ['# Only a title', /missing required sections/], [headingsOnly, /empty sections/]]) {
     const result = await runtime.execute('report_finding', { title: 'Worker must write valid report if supplied', evidence_ids: [evidence.id], report_markdown })
     assert.match(result.error, expected)
@@ -178,6 +180,7 @@ test('opening a legacy task backfills reports without editing events or overwrit
   const report = path.join(store.dir, reportPath(finding.id))
   const legacyBody = await readFile(report, 'utf8')
   assert.match(legacyBody, /Legacy candidate/)
+  assert.match(legacyBody, /## 危害分类/)
   assert.match(legacyBody, /## PoC绝对路径/)
   assert.match(legacyBody, /并非 Agent 原始报告/)
   assert.equal(await readFile(store.eventsFile, 'utf8'), events)
@@ -231,4 +234,47 @@ test('real HTTP report endpoint previews, downloads, validates identifiers and r
   assert.equal(activeState.activeAgents[0].key, 'running-worker')
   assert.equal(activeState.workerLimit, 7)
   assert.equal(activeState.workerQueueDepth, 2)
+})
+
+test('Verifier assessment renders under 利用前提与综合评价 in verification reports for verified and rejected findings', async t => {
+  const { store, runtime, evidence } = await fixture(t)
+  const service = { config: {}, assertBudget() {} }
+
+  const verifiedFinding = await runtime.execute('report_finding', {
+    title: 'Admin-only command execution',
+    evidence_ids: [evidence.id],
+    report_markdown: workerReport({ title: 'Admin-only command execution' }),
+  })
+  const v1 = new ToolRuntime({ store, service, role: 'verifier', findingId: verifiedFinding.id })
+  const ev1 = await v1.execute('record_evidence', { summary: 'admin exec', content: { uid: '0' } })
+  const res1 = await v1.execute('submit_verification', {
+    verdict: 'verified',
+    cvss_vector: 'CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H',
+    notes: '独立复现确认命令执行，但必须持有管理员 Cookie。',
+    assessment: '利用前提较苛刻（需管理员高权限账号 PR:H），虽可造成 RCE，但在未授权外部攻击场景下实战价值有限。',
+    evidence_ids: [ev1.id],
+    repro: '1. 登录管理员账号\n2. 调用 /admin/exec',
+  })
+  assert.equal(res1.error, undefined)
+  assert.equal(store.state.findings[verifiedFinding.id].verification.assessment, '利用前提较苛刻（需管理员高权限账号 PR:H），虽可造成 RCE，但在未授权外部攻击场景下实战价值有限。')
+  const verReport1 = await readFile(path.join(store.dir, verificationReportPath(verifiedFinding.id)), 'utf8')
+  assert.match(verReport1, /## 利用前提与综合评价\n\n利用前提较苛刻/)
+  assert.ok(verReport1.indexOf('## 利用前提与综合评价') > verReport1.indexOf('## 复测结论'))
+  assert.ok(verReport1.indexOf('## 利用前提与综合评价') < verReport1.indexOf('## 复现步骤'))
+
+  const rejectedFinding = await runtime.execute('report_finding', {
+    title: 'Claimed pre-auth RCE requiring non-default debug flag',
+    evidence_ids: [evidence.id],
+  })
+  const v2 = new ToolRuntime({ store, service, role: 'verifier', findingId: rejectedFinding.id })
+  const res2 = await v2.execute('submit_verification', {
+    verdict: 'rejected',
+    exclusion_reason: 'not_exploitable',
+    notes: '默认配置下接口返回 403，无法复现。',
+    assessment: '依赖非默认调试开关且需管理员开启，默认部署不可利用，综合风险极低。',
+  })
+  assert.equal(res2.error, undefined)
+  const verReport2 = await readFile(path.join(store.dir, verificationReportPath(rejectedFinding.id)), 'utf8')
+  assert.match(verReport2, /## 未通过理由/)
+  assert.match(verReport2, /## 利用前提与综合评价\n\n依赖非默认调试开关/)
 })

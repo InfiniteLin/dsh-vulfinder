@@ -289,4 +289,22 @@ test('Planner context deduplicates notes/summary and role prompts omit redundant
     assert.ok(reportFindingDesc.includes(section))
     assert.ok(submitVerifDesc.includes(section))
   }
+
+  const submitVerifProps = verifierDefs.find((d) => d.name === 'submit_verification').parameters.properties
+  assert.ok(submitVerifProps.assessment, 'submit_verification must expose assessment field for prerequisite & impact evaluation')
+
+  const builderPrompt = await loadPrompt('builder')
+  assert.match(builderPrompt, /official.*image/i)
+  assert.match(builderPrompt, /Fallback to local build/i)
+
+  const plannerPrompt = await loadPrompt('planner')
+  assert.match(plannerPrompt, /Pre-Auth \/ Entry-Point-First/i)
+  assert.match(plannerPrompt, /Map the unauthenticated attack surface first/i)
+
+  const workerPrompt = await loadPrompt('worker')
+  assert.match(workerPrompt, /zero-credential external attacker/i)
+
+  const verifierPrompt = await loadPrompt('verifier')
+  assert.match(verifierPrompt, /Scrutinize exploit prerequisites strictly/i)
+  assert.match(verifierPrompt, /assessment/)
 })

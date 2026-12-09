@@ -1,6 +1,7 @@
 import { newId, nowIso, sha256 } from './util.mjs'
-import { ensureFindingReport, normalizeFindingReport, reportDescriptor, validateAgentReport } from './finding-reports.mjs'
+import { ensureFindingReport, ensureVerificationReport, normalizeFindingReport, reportDescriptor, validateAgentReport } from './finding-reports.mjs'
 import { verificationRating } from './finding-rating.mjs'
+import { normalizeCvssEstimate } from './verify-threshold.mjs'
 
 export const INTENT_STATUSES = new Set([
   'pending',
@@ -124,6 +125,9 @@ export async function addFinding(store, input = {}, intentId = null) {
     if (!store.state.facts[id]) throw new Error(`supporting fact not found: ${id}`)
   }
   const report = normalizeFindingReport(input.report)
+  // Optional, unrated Worker estimate used only to decide whether an automatic
+  // Verifier is worth its cost. The Verifier's own CVSS vector is the real rating.
+  const estimate = normalizeCvssEstimate(input.cvss_estimate ?? input.cvssEstimate)
   // report_markdown is optional during discovery so Workers can stay focused on
   // exploration and evidence; if supplied, it is still strictly validated.
   const hasAgentReport = input.report_markdown !== undefined
@@ -148,6 +152,7 @@ export async function addFinding(store, input = {}, intentId = null) {
       patch.reportMarkdown = reportMarkdown
       patch.reportOrigin = 'worker'
     }
+    if (estimate && estimate.score > (duplicate.estimate?.score ?? -1)) patch.estimate = estimate
     const candidate = { ...duplicate, ...patch }
     await ensureFindingReport(store, candidate, { replaceDraft: true })
     if (candidate.reportFileSha256 !== duplicate.reportFileSha256) {
@@ -164,6 +169,7 @@ export async function addFinding(store, input = {}, intentId = null) {
     summary: String(input.summary ?? title),
     severity: null,
     status,
+    estimate,
     evidenceIds,
     factIds,
     repro,
@@ -194,12 +200,14 @@ export async function updateFindingVerification(store, findingId, input = {}) {
   }
   const notes = String(input.notes ?? input.verification_notes ?? '').trim()
   if (!notes) throw new Error('verification notes are required')
+  const assessment = String(input.assessment ?? '').trim() || null
   const evidenceIds = normalizeIds(input.evidence_ids ?? input.evidenceIds)
   for (const id of evidenceIds) assertEvidence(store.state, id)
   if (verdict === 'verified' && evidenceIds.length === 0) {
     throw new Error('a verified finding requires at least one verification evidence_id')
   }
-  const repro = String(input.repro ?? '').trim() || existing.repro || ''
+  const explicitRepro = String(input.repro ?? '').trim()
+  const repro = explicitRepro || existing.repro || ''
   if (verdict === 'verified' && !repro) {
     throw new Error('a verified finding requires a non-empty repro')
   }
@@ -220,6 +228,8 @@ export async function updateFindingVerification(store, findingId, input = {}) {
     verification: {
       status: verdict,
       notes,
+      ...(assessment ? { assessment } : {}),
+      repro: verdict === 'verified' ? repro : (explicitRepro || null),
       evidenceIds,
       verifiedAt: nowIso(),
     },
@@ -230,9 +240,29 @@ export async function updateFindingVerification(store, findingId, input = {}) {
   }
   const candidate = { ...existing, ...patch }
   await ensureFindingReport(store, candidate, { replaceDraft: true })
+  await ensureVerificationReport(store, candidate, { replace: true })
   if (candidate.reportFileSha256 !== existing.reportFileSha256) {
     patch.reportFileSha256 = candidate.reportFileSha256
   }
+  await store.append({ type: 'finding_updated', payload: { id: findingId, patch } })
+  return store.state.findings[findingId]
+}
+
+export async function markFindingSkipped(store, findingId, { reason, threshold }) {
+  const existing = store.state.findings[findingId]
+  if (!existing) throw new Error(`finding not found: ${findingId}`)
+  const patch = {
+    verification: {
+      ...(existing.verification ?? {}),
+      status: 'skipped',
+      notes: reason,
+      threshold,
+      skippedAt: nowIso(),
+    },
+  }
+  const candidate = { ...existing, ...patch }
+  await ensureFindingReport(store, candidate, { replaceDraft: true })
+  if (candidate.reportFileSha256 !== existing.reportFileSha256) patch.reportFileSha256 = candidate.reportFileSha256
   await store.append({ type: 'finding_updated', payload: { id: findingId, patch } })
   return store.state.findings[findingId]
 }
@@ -348,6 +378,7 @@ export function graphOverview(state) {
       title: finding.title,
       severity: finding.severity,
       rating: finding.rating ?? null,
+      estimate: finding.estimate ?? null,
       status: finding.status,
       verification: finding.verification ?? { status: 'unverified' },
       evidence_ids: finding.evidenceIds,

@@ -1,6 +1,7 @@
 // Scripted Worker/Verifier output for tests, independent of backend report generation.
 export function workerReport({
   title = 'Fixture finding',
+  impactCategory = '越权操作与账号接管',
   versions = '待补充',
   prerequisites = '待补充',
   impact = '待验证',
@@ -20,6 +21,9 @@ export function workerReport({
 
 ## 漏洞名称
 ${title}
+
+## 危害分类
+${impactCategory}
 
 ## 影响版本范围
 ${versionText}

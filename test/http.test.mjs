@@ -142,6 +142,6 @@ test('dashboard API rejects missing parameters, bad methods and unknown routes',
 
   const absent = response()
   await handler({ method: 'GET', url: '/vulfinder/api/state?taskId=not-there' }, absent)
-  assert.equal(absent.statusCode, 500)
+  assert.equal(absent.statusCode, 404)
   assert.match(absent.json().error, /not found/i)
 })

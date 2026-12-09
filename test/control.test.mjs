@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { addGoal, addIntent, patchIntent } from '../src/graph.mjs'
+import { addEvidence, addGoal, addIntent, patchIntent, updateEnvironment } from '../src/graph.mjs'
 import { FakeModelGateway, toolCall } from '../src/model.mjs'
 import { VulfinderService } from '../src/service.mjs'
 import { TaskStore } from '../src/store.mjs'
@@ -105,6 +105,124 @@ test('cancel accepts paused_model and settles every unfinished intent once', asy
   assert.equal(service.store.state.intents[pending.intent.id].status, 'cancelled')
   assert.equal(service.store.state.intents[blocked.intent.id].status, 'cancelled')
   await assert.rejects(() => service.cancel(), /finished|cancelled/)
+})
+
+test('resume reopens a done task with goal/env reset and notifies Main again on second completion', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-reopen-done-'))
+  const followups = []
+  const mainAgent = { followup(msg) { followups.push(msg) } }
+  let plannerRound = 0
+  let workerCalls = 0
+  const gateway = new FakeModelGateway((request) => {
+    const userText = latestUser(request)
+    if (isPlanner(request)) {
+      const addedThisTurn = request.messages.some((m) =>
+        m.role === 'assistant' && m.tool_calls?.some((c) => c.function?.name === 'add_intent'),
+      )
+      if (addedThisTurn) return { content: 'waiting for worker' }
+      plannerRound += 1
+      const goalMatch = /"id": "(goal-[^"]+)"/.exec(userText)
+      const goalId = goalMatch?.[1]
+      const evidenceIds = [...userText.matchAll(/"id": "(evidence-[^"]+)"/g)].map((m) => m[1])
+      if (plannerRound === 1) {
+        return { toolCalls: [toolCall('add_intent', { intents: [{ summary: 'First-pass RCE audit' }] })] }
+      }
+      if (plannerRound === 2) {
+        return { toolCalls: [toolCall('prove_goal', { goal_id: goalId, evidence_id: evidenceIds.at(-1), reason: 'First pass complete.' })] }
+      }
+      if (plannerRound === 3) {
+        assert.match(userText, /Reopened task:/)
+        assert.match(userText, /Deepen plugin upload chain/)
+        return { toolCalls: [toolCall('add_intent', { intents: [{ summary: 'Second-pass plugin upload audit' }] })] }
+      }
+      return { toolCalls: [toolCall('prove_goal', { goal_id: goalId, evidence_id: evidenceIds.at(-1), reason: 'Second pass complete.' })] }
+    }
+    workerCalls += 1
+    const recorded = request.messages.some((m) => m.role === 'assistant' && m.tool_calls?.some((c) => c.function?.name === 'record_evidence'))
+    if (!recorded) {
+      return {
+        toolCalls: [toolCall('record_evidence', { summary: `pass-${workerCalls} proof`, content: { pass: workerCalls } })],
+      }
+    }
+    return { toolCalls: [toolCall('finish', { status: 'done', summary: `pass-${workerCalls} finished` })] }
+  })
+
+  const service = await VulfinderService.start({
+    dir,
+    goal: 'Audit target for RCE.',
+    scope: ['127.0.0.1'],
+    gateway,
+    mainAgent,
+    config: { maxWorkers: 1, modelRetries: 0, dockerRunner: async () => ({ code: 0, stdout: '', stderr: '' }) },
+  })
+  t.after(async () => {
+    await service.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  })
+
+  await service.store.waitFor((state) => state.status === 'done', { timeoutMs: 5000 })
+  await service.waitForIdle()
+  assert.equal(service.store.state.goalMet, true)
+  assert.equal(followups.length, 1)
+
+  // Simulate a previously ready Docker environment whose containers were torn down on completion.
+  await updateEnvironment(service.store, {
+    status: 'ready',
+    endpoints: ['http://127.0.0.1:18080'],
+    containers: [{ id: 'c1', name: 'old-app', service: 'app', image: 'img', status: 'Up', ports: '' }],
+  })
+
+  const reopened = await service.resume({ hint: 'Deepen plugin upload chain' })
+  assert.equal(reopened.status, 'running')
+  assert.equal(reopened.goalMet, false)
+  assert.equal(service.store.state.goals[0].status, 'open')
+  assert.ok(service.store.state.goals[0].reopenedAt)
+  assert.equal(service.store.state.environment.status, 'idle')
+  assert.deepEqual(service.store.state.environment.endpoints, [])
+  assert.ok(service.store.state.hints.some((h) => h.text === 'Deepen plugin upload chain'))
+  assert.ok(service.store.state.milestones.some((m) => m.name === 'reopened'))
+
+  await service.store.waitFor((state) => state.status === 'done' && Object.keys(state.intents).length === 2, { timeoutMs: 5000 })
+  await service.waitForIdle()
+  assert.equal(service.store.state.goalMet, true)
+  assert.equal(followups.length, 2, 'second completion must notify Main again')
+
+  // Verify replay reproduces the reopened + re-completed state cleanly.
+  const replayed = await new TaskStore(dir, service.store.taskId).open()
+  t.after(() => replayed.close())
+  assert.equal(replayed.state.status, 'done')
+  assert.equal(replayed.state.goalMet, true)
+  assert.equal(Object.keys(replayed.state.intents).length, 2)
+  assert.ok(replayed.state.goals[0].reopenedAt)
+})
+
+test('resume can also reopen a cancelled task', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-reopen-cancelled-'))
+  const store = await TaskStore.create(dir, {
+    taskId: `task-${Date.now()}`,
+    goal: 'Resume after cancel.',
+    scope: ['127.0.0.1'],
+    constraints: [],
+  })
+  const goal = await addGoal(store, 'Resume after cancel.')
+  const ev = await addEvidence(store, { type: 'note', summary: 'prior evidence' })
+  await store.patchTask({ status: 'cancelled', reason: 'cancelled_by_user' })
+  await store.close()
+
+  const gateway = new FakeModelGateway(() => ({
+    toolCalls: [toolCall('prove_goal', { goal_id: goal.id, evidence_id: ev.id, reason: 'Resumed and completed.' })],
+  }))
+  const service = await VulfinderService.attach({ dir, taskId: store.taskId, gateway })
+  t.after(async () => {
+    await service.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  })
+
+  const resumed = await service.resume({ hint: 'Continue from where we cancelled' })
+  assert.equal(resumed.status, 'running')
+  await service.store.waitFor((state) => state.status === 'done', { timeoutMs: 5000 })
+  await service.waitForIdle()
+  assert.equal(service.store.state.goalMet, true)
 })
 
 function isPlanner(request) {

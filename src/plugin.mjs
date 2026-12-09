@@ -64,7 +64,17 @@ export function registerVulfinderTools({ tools, gatewayFactory, makeRuntime = nu
   }
 
   const serviceFor = async (taskId, exec = null) => {
-    if (services.has(taskId)) return services.get(taskId)
+    if (services.has(taskId)) {
+      const existing = services.get(taskId)
+      if (!existing.closed && exec?.agent) {
+        existing.mainAgent = exec.agent
+        if (!existing.doing && makeRuntime) {
+          const nextRuntime = makeRuntime(exec.agent)
+          if (nextRuntime) existing.runtime = nextRuntime
+        }
+      }
+      return existing
+    }
     const runtime = makeRuntime?.(exec?.agent ?? null) ?? null
     const gateway = runtime ? null : await gatewayFactory()
     const taskRoot = await storage.findTaskRoot(taskId)
@@ -98,6 +108,7 @@ export function registerVulfinderTools({ tools, gatewayFactory, makeRuntime = nu
       constraints: args.constraints ?? [],
       model: args.model ?? null,
       roleModels: settings.defaultRoleModels,
+      verifyMinScore: settings.defaultVerifyMinScore,
       gateway,
       runtime,
       mainAgent: exec?.agent ?? null,
@@ -151,13 +162,16 @@ export function registerVulfinderTools({ tools, gatewayFactory, makeRuntime = nu
     return service.pause()
   }, { timeoutMs: 15_000 }))
 
-  register(tool('vulfinder_resume', 'Resume a paused task and restart the background scheduler.', {
+  register(tool('vulfinder_resume', 'Resume a paused task or reopen a completed (done) or cancelled task to continue investigating, and restart the background scheduler. Optionally pass `hint` with the follow-up direction.', {
     type: 'object',
-    properties: { task_id: { type: 'string' } },
+    properties: {
+      task_id: { type: 'string' },
+      hint: { type: 'string', description: 'Optional follow-up instruction or new direction when resuming or reopening a task.' },
+    },
     required: ['task_id'],
   }, async (args, exec) => {
     const service = await serviceFor(String(args.task_id), exec)
-    return service.resume()
+    return service.resume({ hint: args.hint ?? null })
   }, { timeoutMs: 15_000 }))
 
   register(tool('vulfinder_cancel', 'Cancel a task and abort in-flight work.', {
@@ -318,6 +332,13 @@ export async function apply(ctx, config = {}) {
       agents,
       presets: explicitPresets,
       roleBinding: true,
+      getDefaultModel: () => {
+        const selected = defaultModelService?.currentSelection?.()
+        if (selected?.provider && selected?.model) return selected
+        // Older hosts may lack the default-selection service. Use Main's
+        // route as the common fallback for ALL roles, never a child Planner.
+        return agent.session?.requestHeader?.()?.config ?? agent.options ?? null
+      },
       logger,
     })
   }

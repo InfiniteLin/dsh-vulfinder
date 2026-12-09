@@ -265,6 +265,7 @@ function buildHandlers(runtime) {
           title: finding.title,
           severity: finding.severity,
           rating: finding.rating ?? null,
+          estimate: finding.estimate ?? null,
           status: finding.status,
           verification: finding.verification ?? { status: 'unverified' },
           evidence_ids: finding.evidenceIds,
@@ -275,7 +276,7 @@ function buildHandlers(runtime) {
       }),
     },
     verify_finding: {
-      description: 'Queue an independent clean-context Verifier subagent to reproduce a reported finding, filter false positives, and author the final verified vulnerability report.',
+      description: 'Queue an independent clean-context Verifier subagent to reproduce a reported finding, filter false positives, and author the final verified vulnerability report. Findings are verified automatically when reported unless their estimated CVSS is below the console verification threshold (verification status "skipped"); call this explicitly to verify a skipped low-value finding that is a link in a higher-impact chain.',
       parameters: {
         type: 'object',
         properties: {
@@ -394,6 +395,7 @@ function buildHandlers(runtime) {
         if (subArgs.length === 0) throw new Error('docker subcommand is required')
         const cwd = args.cwd ? resolveInside(envRoot, args.cwd) : envRoot
         const timeoutMs = clampBuildTimeout(args.timeout_ms, service?.config?.buildTimeoutMs ?? 300_000)
+        await service?.ensureDockerBaseline?.()
         const { argv } = injectDockerLabels(['docker', ...subArgs], { taskId: store.state.taskId })
         service?.markDockerUsed?.()
         return runDocker({ argv, cwd, timeoutMs })
@@ -696,13 +698,13 @@ function buildHandlers(runtime) {
       },
     },
     add_intent: {
-      description: 'Add up to 4 concrete intents. Each intent needs summary, optional parent_ids (facts/findings only), asset_ids, and priority. Workers can install and use tools directly via run_command.',
+      description: 'Add one or more concrete intents. Each intent needs summary, optional parent_ids (facts/findings only), asset_ids, and priority. Workers can install and use tools directly via run_command.',
       parameters: {
         type: 'object',
         properties: {
           intents: {
             type: 'array',
-            maxItems: 4,
+            minItems: 1,
             items: {
               type: 'object',
               properties: {
@@ -720,7 +722,6 @@ function buildHandlers(runtime) {
       run: async (args) => {
         const intents = Array.isArray(args.intents) ? args.intents : []
         if (intents.length === 0) throw new Error('intents must contain at least one item')
-        if (intents.length > 4) throw new Error('at most 4 intents per call')
         const results = []
         for (const item of intents) {
           const result = await addIntent(store, item, 'planner')
@@ -741,11 +742,27 @@ function buildHandlers(runtime) {
         },
         required: ['goal_id', 'evidence_id', 'reason'],
       },
-      run: async (args) => proveGoal(store, {
-        goalId: args.goal_id,
-        evidenceId: args.evidence_id,
-        reason: args.reason,
-      }),
+      run: async (args) => {
+        const findings = Object.values(store.state.findings ?? {})
+        const unverified = findings.filter((f) => (f.verification?.status ?? 'unverified') === 'unverified')
+        if (unverified.length > 0 && service?.runtime && typeof service.enqueueVerifier === 'function') {
+          for (const item of unverified) {
+            await service.enqueueVerifier({ findingId: item.id, auto: true, signal: runtime.signal })
+          }
+        }
+        const verifying = Object.values(store.state.findings ?? {}).filter((f) => f.verification?.status === 'verifying')
+        if (verifying.length > 0) {
+          const ids = verifying.map((f) => f.id)
+          throw new Error(
+            `cannot prove_goal while ${ids.length} finding(s) are still awaiting independent Verifier rating (${ids.join(', ')}); wait for all Verifiers to settle before calling prove_goal`,
+          )
+        }
+        return proveGoal(store, {
+          goalId: args.goal_id,
+          evidenceId: args.evidence_id,
+          reason: args.reason,
+        })
+      },
     },
     get_intent: {
       description: 'Return the current intent, task context, referenced assets, and upstream parent facts/findings.',
@@ -825,15 +842,19 @@ function buildHandlers(runtime) {
         if (args.args.some((item) => typeof item !== 'string' || item.length === 0)) throw new Error('argv entries must be non-empty strings')
         const cwd = args.cwd ? resolveInside(workspaceRoot, args.cwd) : workspaceRoot
         await ensureDir(cwd)
+        await service?.ensureDockerBaseline?.()
+        service?.markCommandUsed?.()
         const ownerId = runtime.role === 'worker' ? intentId : runtime.role === 'verifier' ? findingId : null
         const { argv, touchedDocker } = injectDockerLabels(args.args, { taskId: store.state.taskId, ownerId })
         const timeoutMs = clampTimeout(args.timeout_ms, service.config.commandTimeoutMs)
         const env = {
           VULFINDER_TASK: store.state.taskId,
           VULFINDER_INTENT: String(intentId ?? ''),
+          VULFINDER_OWNER: String(ownerId ?? ''),
           VULFINDER_SCOPE: JSON.stringify(store.state.scope ?? []),
           VULFINDER_WORKSPACE: cwd,
-          ...(touchedDocker ? { COMPOSE_PROJECT_NAME: composeProject, DOCKER_SCAN_SUGGEST: 'false' } : {}),
+          COMPOSE_PROJECT_NAME: composeProject,
+          DOCKER_SCAN_SUGGEST: 'false',
         }
         if (touchedDocker) {
           service?.markDockerUsed?.(ownerId)
@@ -972,6 +993,7 @@ function buildHandlers(runtime) {
           evidence_ids: { type: 'array', items: { type: 'string' } },
           fact_ids: { type: 'array', items: { type: 'string' }, description: 'Existing facts that support this finding. Record them with add_fact first.' },
           repro: { type: 'string' },
+          cvss_estimate: { type: 'string', description: 'Your quick, unverified CVSS:3.1 base vector estimate for this finding (all eight metrics, e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N). The server computes the score only to decide whether an independent Verifier is worth spending; it is NOT the final rating. Estimate honestly from the realistic prerequisites and impact — never inflate to force verification or deflate to hide a real issue.' },
           report: findingReportSchema,
           report_markdown: { type: 'string', description: reportMarkdownDescription('optional') },
         },
@@ -987,16 +1009,17 @@ function buildHandlers(runtime) {
       },
     },
     submit_verification: {
-      description: 'Settle independent verification for a finding. verdict="verified" requires verification evidence_ids, non-empty repro, and the complete 6-section vulnerability report in report_markdown (unless an agent-authored report already exists); verdict="rejected" or "inconclusive" requires notes.',
+      description: 'Settle independent verification for a finding. verdict="verified" requires verification evidence_ids, non-empty repro, and the complete 7-section vulnerability report in report_markdown (unless an agent-authored report already exists); verdict="rejected" or "inconclusive" requires notes.',
       parameters: {
         type: 'object',
         properties: {
           verdict: { type: 'string', enum: ['verified', 'rejected', 'inconclusive'] },
           cvss_vector: { type: 'string', description: 'CVSS:3.1 base vector (AV, AC, PR, UI, S, C, I, A). Required for verdict="verified" unless exclusion_reason="public_poc" is set. The server computes the score and severity.' },
           exclusion_reason: { type: 'string', enum: ratingExclusions, description: 'Mark as not counted and explain the basis in notes. Mutually exclusive with cvss_vector. For verdict="verified", only public_poc is allowed (only when backed by task evidence, never memory); disallowed for verdict="inconclusive".' },
-          notes: { type: 'string', description: 'Independent verification summary, observed behavior, and reasoning.' },
+          notes: { type: 'string', description: 'Chinese verification summary: for verified, summarize confirmed impact and CVSS rationale; for rejected, state clear rejection reasons and observed disconfirming behavior; for inconclusive, state the blocker.' },
+          assessment: { type: 'string', description: 'Independent Chinese evaluation of exploit prerequisites and overall practical risk (rendered under ## 利用前提与综合评价 in # 验证报告): explicitly judge whether the prerequisites are harsh (unauthenticated vs. low/high privilege, default vs. non-default config, remote vs. local, user interaction, pre-existing secrets) and weigh them together with actual vulnerability impact.' },
           evidence_ids: { type: 'array', items: { type: 'string' }, description: 'Fresh evidence ids recorded during verification (required when verdict is "verified").' },
-          repro: { type: 'string', description: 'Verified, clean reproduction steps and PoC (required when verdict is "verified").' },
+          repro: { type: 'string', description: 'Step-by-step Chinese reproduction procedure with commands/requests and observed output (required when verdict is "verified"; rendered in # 验证报告).' },
           report: findingReportSchema,
           report_markdown: { type: 'string', description: reportMarkdownDescription('verified') },
         },
@@ -1010,7 +1033,9 @@ function buildHandlers(runtime) {
           type: 'milestone',
           payload: { kind: 'finding_verified', findingId: updated.id, verdict: updated.verification?.status },
         })
-        service.notifyProgress?.()
+        if (!service?.verifierJobs?.has?.(updated.id)) {
+          service?.notifyProgress?.()
+        }
         return findingReceipt(updated)
       },
     },
@@ -1289,6 +1314,7 @@ function findingReceipt(finding) {
     title: finding.title,
     severity: finding.severity,
     rating: finding.rating ?? null,
+    estimate: finding.estimate ?? null,
     status: finding.status,
     deduped: Boolean(finding.deduped),
     evidenceIds: finding.evidenceIds ?? [],

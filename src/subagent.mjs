@@ -153,7 +153,7 @@ export function agentOptionsFromModel(model) {
  * task before the next graph mutation.
  */
 export class DshSubagentRuntime {
-  constructor({ subagents, parent, agents = null, presets = {}, provider = 'spawn', delivery = 'caller', maxDepth = null, roleBinding = false, logger = null }) {
+  constructor({ subagents, parent, agents = null, presets = {}, provider = 'spawn', delivery = 'caller', maxDepth = null, roleBinding = false, getDefaultModel = null, logger = null }) {
     if (!subagents?.startActivation) throw new SubagentRuntimeError('DSH subagents service is unavailable')
     if (!parent) throw new SubagentRuntimeError('a parent DSH agent is required to start Planner/Worker subagents')
     this.subagents = subagents
@@ -165,6 +165,7 @@ export class DshSubagentRuntime {
     this.delivery = delivery
     this.maxDepth = maxDepth
     this.roleBinding = Boolean(roleBinding)
+    this.getDefaultModel = getDefaultModel
     this.logger = logger
     this.active = new Set()
     this.pending = new Set()
@@ -172,8 +173,27 @@ export class DshSubagentRuntime {
     this.openSessions = new Set()
   }
 
+  resolveModelOptions(model = null) {
+    const requested = agentOptionsFromModel(model)
+    if (requested?.provider || !this.getDefaultModel) return requested
+    // DSH inherits the delegating Agent's route when agentOptions is omitted.
+    // A default-role Worker must use the host default, not Planner's override.
+    const selected = this.getDefaultModel()
+    if (!selected?.provider || !selected?.model) {
+      throw new SubagentRuntimeError('无法确定 Harness 默认模型，请检查默认模型配置')
+    }
+    if (requested) return { provider: selected.provider, ...requested }
+    return {
+      provider: selected.provider,
+      model: selected.model,
+      // Explicit undefined clears a parent's effort even on the same route.
+      reasoningEffort: selected.reasoningEffort,
+    }
+  }
+
   prepareActivationRequest({ role, prompt, signal, label = null, model = null }) {
     const name = label ?? `vulfinder-${role}`
+    const agentOptions = this.resolveModelOptions(model)
     const request = {
       provider: this.provider,
       label: name,
@@ -197,7 +217,6 @@ export class DshSubagentRuntime {
       })
     }
     if (this.maxDepth != null) request.maxDepth = this.maxDepth
-    const agentOptions = agentOptionsFromModel(model)
     if (agentOptions) request.agentOptions = agentOptions
     return { name, preset, request, reservedChildId }
   }
@@ -557,6 +576,9 @@ export class DshSubagentRuntime {
   }
 
   async terminateSessions() {
+    // Include children whose activation was still starting when Stop was
+    // clicked; disposeAll alone cannot stop a resumed native session.
+    await Promise.allSettled([...this.pending])
     const settled = await Promise.allSettled([...this.sessions].map(async id => {
       const agent = this.agents?.get?.(id)
       if (agent?.cancel) {
@@ -565,7 +587,7 @@ export class DshSubagentRuntime {
       } else {
         // Hosts without an Agent registry can still interrupt continuable
         // children after their original activation result has settled.
-        this.subagents.interrupt?.(id, { kind: 'user' })
+        await this.subagents.interrupt?.(id, { kind: 'user' })
       }
     }))
     const failures = settled.filter(result => result.status === 'rejected').map(result => result.reason)
