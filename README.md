@@ -264,3 +264,15 @@ node scripts/cli.mjs list --dir .vulfinder
 本项目采用 **GNU Affero General Public License v3.0 (AGPL-3.0)** 许可协议发布，完整协议见 [LICENSE](LICENSE)。
 
 本项目的 Planner / Worker 提示词契约、意图图不变量与部分调度设计移植并改写自开源项目 [ARTEX](https://github.com/Autumn-27/artex)（AGPL-3.0），未嵌入 ARTEX 的 Go / PostgreSQL / Next.js 运行时代码。详细的改编范围与版权声明请见 [NOTICE](NOTICE)。
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/#InfiniteLin/dsh-vulfinder&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=InfiniteLin/dsh-vulfinder&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=InfiniteLin/dsh-vulfinder&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=InfiniteLin/dsh-vulfinder&type=Date" />
+ </picture>
+</a>
