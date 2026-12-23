@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
-import { CheckCheck, Cpu, FolderOpen, Layers3, Settings2, ShieldCheck, SquareActivity, Copy, X } from "lucide-react";
+import { Cpu, FolderOpen, Layers3, Settings2, ShieldCheck, SlidersHorizontal, SquareActivity, X } from "lucide-react";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { WorkerSettingsPanel } from "./WorkerSettingsPanel";
 import { RoleModelSettingsPanel } from "./RoleModelSettingsPanel";
-import { VerifyThresholdSettingsPanel, formatVerifyThreshold } from "./VerifyThresholdSettingsPanel";
+import { VerifyThresholdSettingsPanel } from "./VerifyThresholdSettingsPanel";
+import { RuntimePolicySettingsPanel } from "./RuntimePolicySettingsPanel";
+import { TaskDataPanel } from "./TaskDataPanel";
 import type { DataSource, Snapshot } from "./types";
 
 const tabs = [
@@ -11,53 +13,9 @@ const tabs = [
   { key: "workers", label: "并发", Icon: Layers3 },
   { key: "models", label: "模型", Icon: Cpu },
   { key: "verify", label: "复核", Icon: ShieldCheck },
+  { key: "policy", label: "策略", Icon: SlidersHorizontal },
   { key: "task", label: "任务", Icon: SquareActivity },
 ] as const;
-
-function TaskInfo({ task }: { task: Snapshot | null }) {
-  const [copied, setCopied] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1800);
-    return () => clearTimeout(timer);
-  }, [copied]);
-
-  if (!task) return <p className="vf-settings-hint">选中任务后可查看运行数据和复制快照。</p>;
-  const stats = [
-    ["Worker 上限", task.workerLimit === null ? "不设上限" : task.workerLimit ?? "—"],
-    ["复核阈值", formatVerifyThreshold(task.verifyMinScore)],
-    ["排队 Worker", task.workerQueueDepth ?? 0],
-    ["模型调用", task.usage?.calls ?? 0],
-    ["工具调用", Number(task.stats?.toolCalls ?? 0)],
-  ];
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(task, null, 2));
-      setCopied(true);
-      setError("");
-    } catch {
-      setCopied(false);
-      setError("复制失败，请检查浏览器剪贴板权限。");
-    }
-  };
-  return (
-    <div className="vf-settings-form">
-      <div className="vf-settings-section-head"><h3>任务信息</h3></div>
-      <div className="vf-settings-task-id"><span>任务 ID</span><code title={task.taskId}>{task.taskId}</code></div>
-      <dl className="vf-settings-values">
-        {stats.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-      </dl>
-      <div className="vf-settings-actions">
-        <button type="button" className="vf-settings-button" onClick={copy}>
-          {copied ? <CheckCheck size={14} /> : <Copy size={14} />}
-          {copied ? "已复制快照" : "复制任务快照"}
-        </button>
-      </div>
-      {error && <p className="vf-settings-error" role="alert">{error}</p>}
-    </div>
-  );
-}
 
 export function ConsoleSettings({ id, source, taskId, task, onSaved, onClose }: {
   id: string;
@@ -93,7 +51,8 @@ export function ConsoleSettings({ id, source, taskId, task, onSaved, onClose }: 
     <WorkerSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
     <RoleModelSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
     <VerifyThresholdSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
-    <TaskInfo key={taskId} task={task} />,
+    <RuntimePolicySettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
+    tabs[selected].key === "task" && <TaskDataPanel key={taskId} task={task} />,
   ];
 
   return (

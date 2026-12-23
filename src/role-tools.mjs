@@ -129,8 +129,15 @@ function roleTool(spec, role, { getSubagents, workerPreset, verifierPreset, buil
         && service.store?.state?.status === 'running'
       ) {
         const queued = []
-        for (const item of value.intents) {
-          if (item.status !== 'pending') continue
+        const pendingItems = value.intents
+          .filter((item) => item.status === 'pending')
+          .map((item, idx) => ({
+            item,
+            idx,
+            priority: Number(service.store?.state?.intents?.[item.id]?.priority ?? 5),
+          }))
+          .sort((a, b) => b.priority - a.priority || a.idx - b.idx)
+        for (const { item } of pendingItems) {
           queued.push(await service.enqueueWorker({
             intentId: item.id,
             parent: exec.agent,

@@ -159,6 +159,7 @@ export function FindingReportPanel({
         </div>
       </div>
       <p className="vf-report-path" title={displayPath}>{displayPath}</p>
+      <p className="vf-context-note">自动生成的内容仍需人工核实。</p>
       {!/^> 漏洞评级：/m.test(content) && <FindingRating finding={finding} />}
       {source.kind === "demo" && <p className="vf-muted">演示报告 · 不对应真实漏洞</p>}
       {loading ? <p role="status"><LoaderCircle size={14} className="vf-spin" /> 正在读取报告…</p>

@@ -14,6 +14,19 @@ export class Orchestrator {
     let planNeeded = true
     const maxPlannerRounds = this.service.config.maxPlannerRounds
 
+    if (this.service.runtime && this.store.state.status === 'running' && !this.store.state.goalMet) {
+      const progressBeforeBoot = this.service.progressSeq
+      await this.service.enqueueInterruptedVerifications?.(signal)
+      await this.service.enqueuePendingIntents(signal)
+      if (
+        this.service.hasActiveWork()
+        && typeof this.service.needsImmediatePlannerOnStart === 'function'
+        && !this.service.needsImmediatePlannerOnStart()
+      ) {
+        await this.service.waitForWorkerProgress(progressBeforeBoot, signal)
+      }
+    }
+
     while (!signal.aborted) {
       throwIfAborted(signal)
       const state = this.store.state

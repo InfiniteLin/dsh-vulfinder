@@ -135,12 +135,16 @@ const text = value => value == null || value === '' ? '待补充' : String(value
 export function renderFindingReport(state, finding, storeDir = null) {
   const r = finding.report ?? {}
   const verStatus = finding.verification?.status ?? 'unverified'
+  const isHighPrivilegeSkip = verStatus === 'skipped'
+    && (finding.verification?.triageReason === 'high_privileges' || /PR:H/.test(String(finding.verification?.notes ?? '')))
   const banner = verStatus === 'rejected'
     ? '> 该候选发现经独立复核（Verifier）判定未通过，未通过理由详见验证报告。'
     : verStatus === 'verified'
       ? '> 该漏洞已经独立复核（Verifier）验证确认，复现步骤详见验证报告。'
       : verStatus === 'skipped'
-        ? `> 该候选发现预估价值低于复核阈值${finding.estimate ? `（预估 CVSS ${finding.estimate.score.toFixed(1)}）` : ''}，未自动进行独立复核；报告内容为 Worker 探索阶段所得，未经验证。`
+        ? (isHighPrivilegeSkip
+            ? `> 该候选发现需要高权限/管理员权限（PR:H${finding.estimate ? `，预估 CVSS ${finding.estimate.score.toFixed(1)}` : ''}），未自动进行独立复核；报告内容为 Worker 探索阶段所得，未经验证。`
+            : `> 该候选发现预估价值低于复核阈值${finding.estimate ? `（预估 CVSS ${finding.estimate.score.toFixed(1)}）` : ''}，未自动进行独立复核；报告内容为 Worker 探索阶段所得，未经验证。`)
         : finding.reportOrigin === 'draft'
           ? '> 此文件为探索阶段根据已收集证据生成的初始草稿，等待独立复核（Verifier）验证并补全。未知信息保持待补充。'
           : '> 此文件由系统根据历史记录补生成，并非 Agent 原始报告。未知信息保持待补充。'
@@ -149,7 +153,9 @@ export function renderFindingReport(state, finding, storeDir = null) {
     : finding.verification?.status === 'rejected'
       ? '独立复核未通过 / Rejected by independent verifier'
       : finding.verification?.status === 'skipped'
-        ? '低价值·未复核 / Skipped: below verification threshold'
+        ? (isHighPrivilegeSkip
+            ? '高权限前提·未复核 / Skipped: requires high/admin privileges (PR:H)'
+            : '低价值·未复核 / Skipped: below verification threshold')
         : finding.status === 'confirmed'
           ? '已确认（Worker 报告；未独立复核） / Worker-reported confirmed; not independently reviewed'
           : '待验证 / Suspected'

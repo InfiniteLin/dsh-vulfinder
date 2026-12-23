@@ -24,6 +24,8 @@ import {
   Maximize2,
   Minus,
   Moon,
+  Pause,
+  Play,
   Sun,
   Square,
   Network,
@@ -50,6 +52,7 @@ import type {
 import { buildGraph, traceNodes, NODE_WIDTH, NODE_HEIGHT } from "./graph";
 import { ConsoleSettings } from "./ConsoleSettings";
 import { TaskSwitcher } from "./TaskSwitcher";
+import { TaskOverview } from "./TaskOverview";
 import { FindingReportPanel, hasSettledVerification } from "./FindingReportPanel";
 import { FindingRating } from "./FindingRating";
 
@@ -68,10 +71,14 @@ export const statusLabels: Record<string, string> = {
   ready: "环境就绪",
   blocked: "网络/环境阻塞",
   needs_input: "等待输入",
-  suspected: "待验证",
-  confirmed: "已确认",
-  rejected: "未通过",
-  skipped: "低价值·未复核",
+  suspected: "待复核",
+  confirmed: "系统标记通过",
+  rejected: "自动复核未通过",
+  skipped: "未自动复核",
+  verified: "自动复核通过",
+  verifying: "自动复核中",
+  unverified: "未自动复核",
+  inconclusive: "结论不确定",
   observed: "已观测",
   inferred: "推断",
   active: "可用",
@@ -123,6 +130,7 @@ function useData(source: DataSource, visible: boolean) {
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
   const [synced, setSynced] = useState<string>();
+  const [listSynced, setListSynced] = useState<string>();
   const removed = useRef(new Set<string>());
   const refresh = useCallback(() => setReload((n) => n + 1), []);
   const forgetTask = (id: string) => {
@@ -142,6 +150,7 @@ function useData(source: DataSource, visible: boolean) {
         const next = (await source.tasks(controller.signal)).filter(task => !removed.current.has(task.taskId));
         if (cancelled) return;
         setTasks(next);
+        setListSynced(new Date().toISOString());
         setTaskId((current) =>
           next.some((t) => t.taskId === current)
             ? current
@@ -169,7 +178,7 @@ function useData(source: DataSource, visible: boolean) {
     };
   }, [source, visible, reload]);
   useEffect(() => {
-    setSnapshot(null);
+    setSnapshot(current => current?.taskId === taskId ? current : null);
     setLoading(Boolean(taskId));
     setSynced(undefined);
     setStateError("");
@@ -204,7 +213,10 @@ function useData(source: DataSource, visible: boolean) {
     tasks,
     taskId,
     setTaskId,
-    snapshot,
+    snapshot: snapshot?.taskId === taskId ? snapshot : null,
+    listSynced,
+    listError: taskError,
+    detailError: stateError,
     error: taskError || stateError,
     loading,
     refresh,
@@ -775,6 +787,9 @@ export function Console({
     loading,
     refresh,
     synced,
+    listSynced,
+    listError,
+    detailError,
     forgetTask,
   } = useData(source, visible);
   const [tab, setTab] = useState("chain");
@@ -790,12 +805,15 @@ export function Console({
   const openReport = (id: string, kind: ReportKind = "vulnerability") => setReportView({ id, kind });
   const [theme, setTheme] = useState("light");
   const [terminating, setTerminating] = useState(false);
+  const [lifecycleAction, setLifecycleAction] = useState<"pause" | "resume" | null>(null);
   const terminationBusy = useRef(false);
+  const lifecycleBusy = useRef(false);
   const [terminationFeedback, setTerminationFeedback] = useState<{ taskId: string; error?: string; message?: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TaskSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
   const deleteBusy = useRef(false);
   const [deleteError, setDeleteError] = useState("");
+  const [retentionNotice, setRetentionNotice] = useState<{ path?: string } | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [verifyFeedback, setVerifyFeedback] = useState<{ taskId: string; error?: string } | null>(null);
   const requestVerify = async (findingId: string) => {
@@ -813,14 +831,15 @@ export function Console({
   };
   const requestDelete = (task: TaskSummary) => { setDeleteError(""); setDeleteTarget(task); };
   const confirmDelete = async () => {
-    if (!deleteTarget || deleteBusy.current || terminationBusy.current) return;
+    if (!deleteTarget || deleteBusy.current || terminationBusy.current || lifecycleBusy.current) return;
     const id = deleteTarget.taskId;
     deleteBusy.current = true;
     setDeleting(true);
     setDeleteError("");
     try {
       const result = await source.deleteTask(id);
-      if (result.taskId !== id || !result.deleted) throw new Error("尚未确认任务已删除，请重试。");
+      if (result.taskId !== id || !result.deleted) throw new Error("未能确认任务已移入回收站，请重试。");
+      setRetentionNotice({ path: result.trashDir });
       forgetTask(id);
       setDeleteTarget(null);
     } catch (error) { setDeleteError((error as Error).message); refresh(); }
@@ -841,8 +860,53 @@ export function Console({
   const reportFinding = s?.findings.find(f => f.id === reportView?.id);
   const terminationError = terminationFeedback?.taskId === taskId ? terminationFeedback.error || s?.terminationError : s?.terminationError;
   const terminationComplete = s?.status === "done" || (s?.status === "cancelled" && s.terminationStatus === "complete" && !terminationError);
+  const canPauseTask = Boolean(s && s.status === "running");
+  const canResumeTask = Boolean(
+    s && ["paused", "paused_model", "paused_error", "paused_budget", "paused_env", "cancelled", "done"].includes(s.status),
+  );
+  const pauseTask = async () => {
+    if (!s || !canPauseTask || lifecycleBusy.current || terminationBusy.current || deleteBusy.current) return;
+    lifecycleBusy.current = true;
+    setLifecycleAction("pause");
+    setTerminationFeedback(null);
+    try {
+      const result = await source.pause(taskId);
+      setTerminationFeedback({
+        taskId,
+        message: result.status === "paused" ? "任务已暂停，恢复时将直接复用原 Planner 与未完成 Worker 会话。" : "任务状态已更新。",
+      });
+      refresh();
+    } catch (e) {
+      setTerminationFeedback({ taskId, error: (e as Error).message });
+    } finally {
+      lifecycleBusy.current = false;
+      setLifecycleAction(null);
+    }
+  };
+  const resumeTask = async () => {
+    if (!s || !canResumeTask || lifecycleBusy.current || terminationBusy.current || deleteBusy.current) return;
+    lifecycleBusy.current = true;
+    setLifecycleAction("resume");
+    setTerminationFeedback(null);
+    try {
+      const wasDone = s.status === "done";
+      const result = await source.resume(taskId);
+      setTerminationFeedback({
+        taskId,
+        message: result.status === "running"
+          ? (wasDone ? "已重新开启任务并复用原 Planner 会话继续挖掘。" : "任务已恢复，正在复用原 Planner 与未完成 Worker 会话。")
+          : "任务状态已更新。",
+      });
+      refresh();
+    } catch (e) {
+      setTerminationFeedback({ taskId, error: (e as Error).message });
+    } finally {
+      lifecycleBusy.current = false;
+      setLifecycleAction(null);
+    }
+  };
   const terminate = async () => {
-    if (!s || terminationBusy.current || deleteBusy.current || terminationComplete) return;
+    if (!s || terminationBusy.current || lifecycleBusy.current || deleteBusy.current || terminationComplete) return;
     terminationBusy.current = true;
     setTerminating(true);
     setTerminationFeedback(null);
@@ -870,13 +934,13 @@ export function Console({
           <span>漏洞控制台</span>
         </div>
         <div className="vf-header-actions">
-          <span className={`vf-connection ${error ? "offline" : ""}`}>
+          <span className={`vf-connection ${listError ? "offline" : ""}`} aria-live="polite" title="任务列表连接状态">
             <i />
             {source.kind === "demo"
               ? "演示数据"
-              : error
+              : listError
                 ? "连接异常"
-                : synced
+                : listSynced
                   ? "已连接"
                   : "连接中"}
           </span>
@@ -925,16 +989,52 @@ export function Console({
       </header>
       <div className="vf-body">
         <section className="vf-task">
-          <TaskSwitcher tasks={tasks} taskId={taskId} onChange={setTaskId} onDelete={requestDelete} disabled={terminating || deleting}
+          <TaskSwitcher tasks={tasks} taskId={taskId} onChange={setTaskId} onDelete={requestDelete} disabled={terminating || deleting || lifecycleAction !== null}
             renderStatus={(status) => <Badge status={status} />} />
+          {canPauseTask && (
+            <button
+              className="vf-lifecycle-button is-pause"
+              aria-label="暂停任务"
+              title="暂停当前任务，保留靶场容器及所有未完成会话以便后续无缝恢复"
+              disabled={!s || terminating || deleting || lifecycleAction !== null}
+              onClick={pauseTask}
+            >
+              {lifecycleAction === "pause" ? <LoaderCircle size={13} className="vf-spin" /> : <Pause size={12} />}
+              {lifecycleAction === "pause" ? "暂停中" : "暂停"}
+            </button>
+          )}
+          {canResumeTask && (
+            <button
+              className="vf-lifecycle-button is-resume"
+              aria-label={s?.status === "done" ? "继续挖掘" : "恢复任务"}
+              title="直接复用原来的 Planner 会话和未执行完毕的 Worker 会话继续运行"
+              disabled={!s || terminating || deleting || lifecycleAction !== null}
+              onClick={resumeTask}
+            >
+              {lifecycleAction === "resume" ? <LoaderCircle size={13} className="vf-spin" /> : <Play size={12} />}
+              {lifecycleAction === "resume" ? "恢复中" : s?.status === "done" ? "继续" : "恢复"}
+            </button>
+          )}
           <button className="vf-terminate-button" aria-label="终止任务"
             title="终止当前任务及其所有 Agent 会话，保留会话记录和任务产物"
-            disabled={!s || terminating || deleting || terminationComplete}
+            disabled={!s || terminating || deleting || lifecycleAction !== null || terminationComplete}
             onClick={terminate}>
             {terminating ? <LoaderCircle size={13} className="vf-spin" /> : <Square size={12} />}
             {terminating ? "终止中" : terminationComplete && s?.status === "cancelled" ? "已终止" : terminationError ? "重试终止" : "终止"}
           </button>
         </section>
+        {s && <TaskOverview key={s.taskId} task={s} />}
+        {retentionNotice && (
+          <div className="vf-retention-notice">
+            <div>
+              <span role="status">{source.kind === "demo" ? "已移除演示记录，磁盘未改动。" : "已移入回收站，文件仍保留在磁盘上。"}</span>
+              {retentionNotice.path && <details key={retentionNotice.path}>
+                <summary>查看存放位置</summary><code>{retentionNotice.path}</code>
+              </details>}
+            </div>
+            <button className="vf-icon-button" aria-label="关闭回收提示" onClick={() => setRetentionNotice(null)}><X size={14} /></button>
+          </div>
+        )}
         {terminating && <p className="vf-termination-feedback" role="status">正在终止任务及所有 Agent 会话…</p>}
         {terminationError && !terminating
           ? <div className="vf-alert" role="alert"><Unplug size={14} /><span><b>任务未能全部终止</b>{terminationError}</span><button onClick={terminate} disabled={terminating || deleting}>重试终止</button></div>
@@ -943,9 +1043,9 @@ export function Console({
           <div role="alert" className="vf-alert">
             <Unplug size={15} />
             <span>
-              <b>数据同步失败</b>
+              <b>{listError ? "任务列表同步失败" : "任务详情同步失败"}</b>
               {error}
-              {s ? " · 正在显示上一次成功的快照" : ""}
+              {s && detailError ? " · 正在显示上一次成功的快照" : ""}
             </span>
             <button onClick={refresh}>重试</button>
           </div>
@@ -983,7 +1083,7 @@ export function Console({
               <small>
                 {s?.findings.filter((f) => f.status === "confirmed" && f.severity !== "not_counted" && f.verification?.status !== "skipped").length ??
                   0}{" "}
-                已确认
+                系统标记通过
               </small>
             </strong>
           </div>
@@ -1027,7 +1127,10 @@ export function Console({
             aria-label="Agent会话"
           >
             {renderAgentSessions ? (
-              renderAgentSessions(visible && tab === "sessions")
+              <>
+                <p className="vf-context-note">这里显示当前 Harness 会话。切换上方任务不会切换此处的会话。</p>
+                {renderAgentSessions(visible && tab === "sessions")}
+              </>
             ) : (
               <Empty
                 title="请在 Harness 侧栏中查看 Agent会话"
@@ -1212,7 +1315,7 @@ export function Console({
                           <span className="vf-impact-category">{f.report.impactCategory}</span>
                         )}
                       </span>
-                      <Badge status={isSkipped ? "skipped" : f.status} />
+                      <Badge status={f.verification?.status ?? f.status} />
                     </div>
                     <h3>{f.title}</h3>
                     {f.verification?.status === "rejected" && f.verification.notes && (
@@ -1284,7 +1387,7 @@ export function Console({
               return (
                 <div className="vf-findings">
                   <div className="vf-list-heading">
-                    <span>记录发现，追溯证据</span>
+                    <span>自动化结果仍需人工核实</span>
                     <span>{s.totals?.evidence ?? 0} 份证据</span>
                   </div>
                   {verifyFeedback?.taskId === taskId && verifyFeedback.error && (
@@ -1296,19 +1399,19 @@ export function Console({
                   {!s.findings.length && (
                     <Empty
                       title="尚无漏洞发现"
-                      detail="Worker 报告的发现将显示在这里，待验证与已确认状态分开标注。"
+                      detail="系统输出会显示在这里。自动复核的结论仍需人工判断。"
                     />
                   )}
                   {s.findings.length > 0 && !activeFindings.length && (
                     <p className="vf-muted vf-skipped-empty-note">
-                      当前没有达到复核阈值的漏洞发现，以下 {skippedFindings.length} 条低价值条目已默认折叠。
+                      以下 {skippedFindings.length} 条未自动复核的记录已默认折叠。
                     </p>
                   )}
                   {activeFindings.map(renderFindingCard)}
                   {skippedFindings.length > 0 && (
                     <details className="vf-skipped-group">
                       <summary>
-                        低价值已跳过（{skippedFindings.length} 条 · 低于复核阈值）
+                        未自动复核（{skippedFindings.length} 条 · 低价值或需管理员权限）
                       </summary>
                       <div className="vf-skipped-list">
                         {skippedFindings.map(renderFindingCard)}
@@ -1342,8 +1445,13 @@ export function Console({
                               {
                                 finding_reported: "记录漏洞发现",
                                 worker_started: "Worker 开始探索",
+                                agent_resumed: "复用原会话恢复 Agent",
                                 intent_done: "意图执行完成",
                                 task_done: "任务完成",
+                                resumed: "任务已恢复",
+                                reopened: "任务重新开启",
+                                pause_requested: "请求暂停任务",
+                                recovered_stale_owner: "异常中断状态恢复",
                               } as Record<string, string>
                             )[m.name] ?? m.name}
                           </strong>
@@ -1444,7 +1552,7 @@ export function Console({
           onClose={() => setReportView(null)}
         />
       )}
-      {deleteTarget && <DeleteTaskDialog task={deleteTarget} busy={deleting} error={deleteError} onConfirm={confirmDelete}
+      {deleteTarget && <DeleteTaskDialog task={deleteTarget} demo={source.kind === "demo"} busy={deleting} error={deleteError} onConfirm={confirmDelete}
         onClose={() => { if (!deleteBusy.current) setDeleteTarget(null); }} />}
       <footer className="vf-footer">
         <span>
@@ -1453,7 +1561,9 @@ export function Console({
             ? "演示数据 · 不执行扫描"
             : error
               ? "同步中断"
-              : `最后同步 ${time(synced)}`}
+              : !taskId
+                ? listSynced ? `暂无任务 · 列表同步 ${time(listSynced)}` : "正在读取列表"
+                : synced ? `详情同步 ${time(synced)}` : "正在读取详情"}
         </span>
         <span>
           {s?.totals?.evidence ?? 0} 份证据 <FileCheck2 size={11} />

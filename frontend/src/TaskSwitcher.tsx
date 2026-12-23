@@ -110,7 +110,7 @@ export function TaskSwitcher({ tasks, taskId, onChange, onDelete, renderStatus, 
                   {updatedAt(task.updatedAt) && <time dateTime={task.updatedAt}>{updatedAt(task.updatedAt)}</time>}
                 </span>
               </button>
-              <button className="vf-task-delete" aria-label={`删除任务：${displayTitle(task)}`} title="删除任务"
+              <button className="vf-task-delete" aria-label={`移入回收站 ${displayTitle(task)}`} title="移入回收站，文件仍会保留"
                 onClick={() => { close(); onDelete(task); }}><Trash2 size={14} /></button>
               </div>
             ))}

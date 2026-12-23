@@ -16,6 +16,8 @@ import { workerReport } from './helpers/finding-report.mjs'
 
 const LOW_VECTOR = 'CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N' // 3.1 Low
 const MED_VECTOR = 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N' // 4.3 Medium
+const ADMIN_HIGH_VECTOR = 'CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H' // 7.2 High (requires PR:H admin)
+const LOCAL_USER_VECTOR = 'CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H' // 7.8 High (local AV:L + PR:L, allowed)
 
 test('verify-threshold normalization and triage rules default to 4.0 and fail-open on missing estimates', () => {
   assert.equal(DEFAULT_VERIFY_MIN_SCORE, 4.0)
@@ -38,6 +40,21 @@ test('verify-threshold normalization and triage rules default to 4.0 and fail-op
   assert.equal(triageFinding({ estimate: low }, 0).verify, true, 'threshold 0 verifies everything')
   assert.equal(triageFinding({ estimate: null }, 4.0).verify, true, 'missing estimate verifies conservatively')
   assert.equal(triageFinding({ estimate: low }, 3.1).verify, true, 'boundary score >= threshold verifies')
+
+  // Admin-only (PR:H) findings are skipped automatically even with high CVSS scores,
+  // whereas local-vector (AV:L) findings with PR:N/PR:L remain eligible for auto-verification.
+  const adminHigh = normalizeCvssEstimate(ADMIN_HIGH_VECTOR)
+  assert.equal(adminHigh.score, 7.2)
+  const adminTriage = triageFinding({ estimate: adminHigh }, 4.0)
+  assert.equal(adminTriage.verify, false)
+  assert.equal(adminTriage.reason, 'high_privileges')
+  assert.equal(triageFinding({ estimate: adminHigh }, 0).verify, true, 'threshold 0 disables auto-triage including PR:H')
+
+  const localUser = normalizeCvssEstimate(LOCAL_USER_VECTOR)
+  assert.equal(localUser.score, 7.8)
+  const localTriage = triageFinding({ estimate: localUser }, 4.0)
+  assert.equal(localTriage.verify, true, 'local AV:L findings must NOT be filtered out')
+  assert.equal(localTriage.reason, 'above_threshold')
 })
 
 test('defaultVerifyMinScore persists in console-settings.json and survives other setting writes', async (t) => {
@@ -219,6 +236,7 @@ test('auto-verification skips low-estimate findings without blocking prove_goal,
               const findings = Object.values(svc.store.state.findings)
               const chained = findings.find((f) => f.title === 'Chained low finding')
               const med = findings.find((f) => f.title === 'Medium finding')
+              const localPriv = findings.find((f) => f.title === 'Local AV:L privilege escalation')
               if (chained?.verification?.status === 'skipped' && !forcedChained) {
                 forcedChained = true
                 // Explicit Planner call must bypass threshold on the chained finding
@@ -226,8 +244,8 @@ test('auto-verification skips low-estimate findings without blocking prove_goal,
                   task_id: taskId,
                   finding_id: chained.id,
                 }, { agent })
-              } else if (med?.verification?.status === 'verified' && chained?.verification?.status === 'verified') {
-                // Ordinary low finding is still 'skipped' — prove_goal must succeed without verifying it!
+              } else if (med?.verification?.status === 'verified' && localPriv?.verification?.status === 'verified' && chained?.verification?.status === 'verified') {
+                // Ordinary low and PR:H findings are still 'skipped' — prove_goal must succeed without verifying them!
                 const ev = Object.values(svc.store.state.evidence)[0]
                 await roleTools.get('prove_goal').execute({
                   task_id: taskId,
@@ -265,6 +283,20 @@ test('auto-verification skips low-estimate findings without blocking prove_goal,
             intent_id: intentId,
             title: 'Chained low finding',
             cvss_estimate: LOW_VECTOR,
+            evidence_ids: [ev.id],
+          }, { agent })
+          await roleTools.get('report_finding').execute({
+            task_id: taskId,
+            intent_id: intentId,
+            title: 'Admin-only PR:H RCE',
+            cvss_estimate: ADMIN_HIGH_VECTOR,
+            evidence_ids: [ev.id],
+          }, { agent })
+          await roleTools.get('report_finding').execute({
+            task_id: taskId,
+            intent_id: intentId,
+            title: 'Local AV:L privilege escalation',
+            cvss_estimate: LOCAL_USER_VECTOR,
             evidence_ids: [ev.id],
           }, { agent })
           await roleTools.get('report_finding').execute({
@@ -334,6 +366,8 @@ test('auto-verification skips low-estimate findings without blocking prove_goal,
 
   const findings = Object.values(service.store.state.findings)
   const standaloneLow = findings.find((f) => f.title === 'Low-value standalone finding')
+  const adminPrH = findings.find((f) => f.title === 'Admin-only PR:H RCE')
+  const localPriv = findings.find((f) => f.title === 'Local AV:L privilege escalation')
   const chainedLow = findings.find((f) => f.title === 'Chained low finding')
   const medium = findings.find((f) => f.title === 'Medium finding')
 
@@ -342,11 +376,20 @@ test('auto-verification skips low-estimate findings without blocking prove_goal,
   assert.equal(standaloneLow.rating ?? null, null)
   assert.ok(!verifiedFindingIds.includes(standaloneLow.id), 'standalone low-value finding must not consume a Verifier')
 
+  assert.equal(adminPrH.verification.status, 'skipped')
+  assert.equal(adminPrH.verification.triageReason, 'high_privileges')
+  assert.equal(adminPrH.estimate.score, 7.2)
+  assert.ok(!verifiedFindingIds.includes(adminPrH.id), 'PR:H admin finding must not auto-consume a Verifier')
+  const adminDraft = await readFile(path.join(service.store.dir, 'artifacts/reports', `${adminPrH.id}.md`), 'utf8')
+  assert.match(adminDraft, /高权限前提·未复核/)
+  assert.match(adminDraft, /PR:H/)
+
   const skippedDraft = await readFile(path.join(service.store.dir, 'artifacts/reports', `${standaloneLow.id}.md`), 'utf8')
   assert.match(skippedDraft, /低价值·未复核/)
   assert.match(skippedDraft, /预估 CVSS 3\.1/)
 
+  assert.equal(localPriv.verification.status, 'verified', 'AV:L finding must auto-verify')
   assert.equal(chainedLow.verification.status, 'verified')
   assert.equal(medium.verification.status, 'verified')
-  assert.equal(verifiedFindingIds.length, 2)
+  assert.equal(verifiedFindingIds.length, 3)
 })

@@ -6,6 +6,7 @@ export interface Intent {
   priority?: number;
   attempts?: number;
   parentIds?: string[];
+  workerSessionId?: string | null;
   result?: unknown;
   checkpoint?: unknown;
   createdAt?: string;
@@ -87,6 +88,11 @@ export interface HostModelsCatalog {
   defaultModel: string | null;
   models: ModelOption[];
 }
+export interface RuntimePolicy {
+  maxWorkerExploreSteps: number | null;
+  workerWrapupGraceSeconds: number;
+  coldDebounceRounds: number | null;
+}
 export interface Snapshot extends TaskSummary {
   reason?: string | null;
   goalMet?: boolean;
@@ -96,11 +102,14 @@ export interface Snapshot extends TaskSummary {
   workerQueueDepth?: number;
   roleModels?: RoleModels;
   verifyMinScore?: number;
+  runtimePolicy?: RuntimePolicy;
+  plannerSessionId?: string | null;
   activeAgents?: {
     key: string;
     role: string;
     label: string;
     intentId?: string;
+    sessionId?: string | null;
     startedAt?: string;
   }[];
   environment?: {
@@ -112,6 +121,7 @@ export interface Snapshot extends TaskSummary {
   };
   stats?: Record<string, unknown>;
   usage?: { calls?: number; inputTokens?: number; outputTokens?: number };
+  timeBudget?: { maxSeconds: number | null; elapsedSeconds: number | null };
   intents: Intent[];
   facts: Fact[];
   findings: Finding[];
@@ -136,21 +146,34 @@ export interface DataSource {
   tasks(signal?: AbortSignal): Promise<TaskSummary[]>;
   state(id: string, signal?: AbortSignal): Promise<Snapshot>;
   settings(signal?: AbortSignal): Promise<StorageSettings>;
+  storageUsage(index: number, signal?: AbortSignal): Promise<StorageUsage>;
   saveSettings(storageDir: string): Promise<StorageSettings>;
   report(taskId: string, findingId: string, signal?: AbortSignal): Promise<string>;
   verificationReport(taskId: string, findingId: string, signal?: AbortSignal): Promise<string>;
+  pause(taskId: string): Promise<{ taskId: string; status: string }>;
+  resume(taskId: string, hint?: string): Promise<{ taskId: string; status: string }>;
   cancel(taskId: string): Promise<{ taskId: string; status: string }>;
   deleteTask(taskId: string): Promise<{ taskId: string; deleted: boolean; trashDir?: string }>;
   configureWorkers(taskId: string | null, workerLimit: number | null): Promise<{ workerLimit: number | null; defaultWorkerLimit: number | null; appliedToTask: boolean }>;
   models(signal?: AbortSignal): Promise<HostModelsCatalog>;
   configureRoleModels(taskId: string | null, roleModels: RoleModels): Promise<{ roleModels: RoleModels; defaultRoleModels: RoleModels; appliedToTask: boolean }>;
   configureVerifyThreshold(taskId: string | null, verifyMinScore: number): Promise<{ verifyMinScore: number; defaultVerifyMinScore?: number; appliedToTask: boolean }>;
+  configureRuntimePolicy(taskId: string | null, runtimePolicy: RuntimePolicy): Promise<{ runtimePolicy: RuntimePolicy; defaultRuntimePolicy?: RuntimePolicy; appliedToTask: boolean }>;
   verifyFinding(taskId: string, findingId: string): Promise<{ findingId: string; status: string; queued?: boolean }>;
+}
+export interface StorageUsage {
+  root: string;
+  measuredAt: number;
+  tasks: { count: number; bytes: number; partial: boolean };
+  trash: { count: number; bytes: number; partial: boolean; records: {
+    taskId: string; bytes: number; modifiedAt: number; partial: boolean;
+  }[] };
 }
 export interface StorageSettings {
   defaultWorkerLimit: number | null;
   defaultRoleModels?: RoleModels;
   defaultVerifyMinScore?: number;
+  defaultRuntimePolicy?: RuntimePolicy;
   storageDir: string;
   tasksDir: string;
   defaultDir: string;

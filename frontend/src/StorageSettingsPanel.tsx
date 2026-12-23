@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
+import { StorageOverview } from "./StorageOverview";
 import type { DataSource, StorageSettings } from "./types";
 
 export function StorageSettingsPanel({
@@ -81,7 +82,7 @@ export function StorageSettingsPanel({
           </label>
           <dl className="vf-settings-paths">
             <div><dt>新任务目录</dt><dd><code aria-label="新任务保存路径">{preview}</code></dd></div>
-            {artifactDir && <div><dt>当前任务目录</dt><dd><code>{artifactDir}</code></dd></div>}
+            {artifactDir && <div><dt>当前任务目录</dt><dd><code aria-label="当前任务保存路径">{artifactDir}</code></dd></div>}
           </dl>
           <p className="vf-settings-hint">保存时检查目录写入权限，变更仅用于新任务。</p>
           <div className="vf-settings-actions">
@@ -107,6 +108,7 @@ export function StorageSettingsPanel({
           {message}
         </p>
       )}
+      {value && !loading && <StorageOverview key={value.storageDir} source={source} value={value} />}
     </div>
   );
 }

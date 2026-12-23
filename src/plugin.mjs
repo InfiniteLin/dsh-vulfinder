@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { createVulfinderHttpHandler } from './http.mjs'
 import { DshModelGateway } from './model.mjs'
-import { getRoleChild } from './registry.mjs'
+import { getRoleChild, resolveService } from './registry.mjs'
 import { registerRoleTools } from './role-tools.mjs'
 import { VulfinderService } from './service.mjs'
 import { DshSubagentRuntime } from './subagent.mjs'
@@ -64,9 +64,20 @@ export function registerVulfinderTools({ tools, gatewayFactory, makeRuntime = nu
   }
 
   const serviceFor = async (taskId, exec = null) => {
-    if (services.has(taskId)) {
-      const existing = services.get(taskId)
-      if (!existing.closed && exec?.agent) {
+    let existing = services.get(taskId) ?? null
+    if (!existing || existing.closed) {
+      try {
+        const registered = resolveService(taskId)
+        if (registered && !registered.closed && !registered.controlOnly) {
+          existing = registered
+          services.set(taskId, existing)
+        }
+      } catch {
+        // Not registered in memory yet.
+      }
+    }
+    if (existing && !existing.closed) {
+      if (exec?.agent) {
         existing.mainAgent = exec.agent
         if (!existing.doing && makeRuntime) {
           const nextRuntime = makeRuntime(exec.agent)
@@ -109,6 +120,7 @@ export function registerVulfinderTools({ tools, gatewayFactory, makeRuntime = nu
       model: args.model ?? null,
       roleModels: settings.defaultRoleModels,
       verifyMinScore: settings.defaultVerifyMinScore,
+      runtimePolicy: settings.defaultRuntimePolicy,
       gateway,
       runtime,
       mainAgent: exec?.agent ?? null,
@@ -354,6 +366,32 @@ export async function apply(ctx, config = {}) {
     logger?.warn?.('[vulfinder] subagents service unavailable; using the standalone model loop')
   }
 
+  const httpManagedServices = new Set()
+  const resolveExecution = async (taskState = null) => {
+    let liveMain = null
+    if (taskState?.mainSessionId && typeof agents?.get === 'function') {
+      liveMain = agents.get(taskState.mainSessionId) ?? null
+    }
+    if (!liveMain && typeof agents?.list === 'function') {
+      const all = agents.list() ?? []
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        const candidate = all[i]
+        if (candidate?.session?.header?.origin !== 'subagent') {
+          liveMain = candidate
+          break
+        }
+      }
+    }
+    const runtime = liveMain ? makeRuntime(liveMain) : null
+    if (runtime) {
+      return { runtime, gateway: null, mainAgent: liveMain, trackService: (svc) => httpManagedServices.add(svc) }
+    }
+    if (!subagents) {
+      return { runtime: null, gateway: await gatewayFactory(), mainAgent: liveMain, trackService: (svc) => httpManagedServices.add(svc) }
+    }
+    return null
+  }
+
   let disposeTools = null
   let disposeHttp = null
   const mount = (toolsCtx) => {
@@ -371,7 +409,7 @@ export async function apply(ctx, config = {}) {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['tools'], mount)
     // The sidebar console reads this API on the same origin as the GUI. The
-    // route is read-only and does not require the tools service to be present.
+    // route is read-only for GETs and exposes task controls on POSTs.
     ctx.inject(['webServer'], (webCtx) => {
       const server = webCtx?.webServer
       if (!server?.register) return undefined
@@ -383,6 +421,7 @@ export async function apply(ctx, config = {}) {
           logger,
           presets: () => agentPresetsRegistry?.list?.(),
           models: listHostModels,
+          resolveExecution,
         }),
       })
       return () => {
@@ -401,6 +440,10 @@ export async function apply(ctx, config = {}) {
     disposeAgentCreated = null
     disposeHttp?.()
     disposeHttp = null
+    for (const svc of [...httpManagedServices]) {
+      await svc.close().catch(() => {})
+    }
+    httpManagedServices.clear()
     await disposeTools?.()
     disposeTools = null
   }

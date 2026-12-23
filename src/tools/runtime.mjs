@@ -28,13 +28,13 @@ import {
   truncate,
 } from '../util.mjs'
 import {
-  addAsset,
+  FACT_CATEGORIES,
   addEvidence,
   addFact,
   addFinding,
   addIntent,
   compactFactForPlanner,
-  entrypointCoverage,
+  computeColdGraph,
   graphOverview,
   patchIntent,
   proveGoal,
@@ -42,6 +42,15 @@ import {
   updateFindingVerification,
   updatePlannerNotes,
 } from '../graph.mjs'
+
+export const WRAPUP_ALLOWED_WORKER_TOOLS = new Set([
+  'get_intent',
+  'write_file',
+  'record_evidence',
+  'add_fact',
+  'report_finding',
+  'finish',
+])
 
 const MAX_READ_BYTES = 200_000
 const MAX_WRITE_BYTES = 256_000
@@ -99,6 +108,20 @@ export class ToolRuntime {
     const entry = this.handlers[name]
     if (!entry) throw new Error(`unknown tool: ${name}`)
     const args = parseToolArgs(rawArguments)
+    if (
+      this.role === 'worker'
+      && this.intentId
+      && this.service?.isWorkerWrappingUp?.(this.intentId)
+      && !WRAPUP_ALLOWED_WORKER_TOOLS.has(name)
+    ) {
+      const notice = this.service.workerWrapupNotice?.(this.intentId)
+        ?? 'Worker exploration budget reached; probing tools are disabled. Persist your findings/facts and call finish immediately.'
+      return {
+        error: notice,
+        wrapup: true,
+        allowed_tools: [...WRAPUP_ALLOWED_WORKER_TOOLS],
+      }
+    }
     // Finalisation tools must still run when the budget is exhausted. Otherwise a
     // Worker/Verifier that hits the limit cannot settle and its evidence is lost.
     const finalizers = new Set(['finish', 'record_evidence', 'add_fact', 'report_finding', 'prove_goal', 'submit_verification', 'submit_environment', 'update_notes'])
@@ -117,6 +140,14 @@ export class ToolRuntime {
           argsSummary: summarizeArgs(name, args),
         },
       })
+      if (this.role === 'worker' && this.intentId) {
+        const wrapupNotice = this.service?.recordWorkerToolStep?.(this.intentId, name)
+        if (wrapupNotice) {
+          return isPlainObject(result)
+            ? { ...result, _wrapup_required: wrapupNotice }
+            : { result, _wrapup_required: wrapupNotice }
+        }
+      }
       return result
     } catch (error) {
       if (isAbortError(error)) throw error
@@ -132,7 +163,12 @@ export class ToolRuntime {
           argsSummary: summarizeArgs(name, args),
         },
       })
-      return { error: truncate(error?.message ?? String(error), 1000) }
+      const payload = { error: truncate(error?.message ?? String(error), 1000) }
+      if (this.role === 'worker' && this.intentId) {
+        const wrapupNotice = this.service?.recordWorkerToolStep?.(this.intentId, name)
+        if (wrapupNotice) payload._wrapup_required = wrapupNotice
+      }
+      return payload
     }
   }
 }
@@ -141,7 +177,6 @@ const PLANNER_TOOL_NAMES = [
   'graph_overview',
   'node_detail',
   'list_facts',
-  'list_untested_assets',
   'update_notes',
   'list_findings',
   'verify_finding',
@@ -161,9 +196,9 @@ const WORKER_TOOL_NAMES = [
   'write_file',
   'run_command',
   'http_request',
+  'docker_logs',
   'record_evidence',
   'add_fact',
-  'add_asset',
   'report_finding',
   'finish',
 ]
@@ -245,12 +280,14 @@ function buildHandlers(runtime) {
 
   return {
     graph_overview: {
-      description: 'Return the persisted task graph: goals, intents (with Worker results and files_read summary), entrypoint_coverage, counts, recent facts (with truncated detail preview), findings (with verification status), hints and planner notes.',
+      description: 'Return the persisted task graph: goals, open/running/recent_done intents, folded cold_branches (settled dead-end branches), pinned anchor_facts (attack_surface & candidate_sink), hot recent facts, findings (with verification status), counts, hints and planner notes.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
-      run: async () => graphOverview(store.state),
+      run: async () => graphOverview(store.state, {
+        coldDebounceRounds: service?.coldDebounceRounds !== undefined ? service.coldDebounceRounds : service?.config?.coldDebounceRounds,
+      }),
     },
     node_detail: {
-      description: 'Inspect full details of one or more graph nodes by id (fact-*, evidence-*, intent-*, finding-*, asset-*, goal-*). For facts, returns the full un-truncated detail and cited evidence metadata; for evidence, reads the saved artifact payload; for intents, returns full Worker result, files_read list, yielded nodes, and step-by-step tool trace to check whether exploration was thorough; for assets, returns covering intents.',
+      description: 'Inspect full details of one or more graph nodes by id (fact-*, evidence-*, intent-*, finding-*, goal-*). For facts, returns the full un-truncated detail and cited evidence metadata; for evidence, reads the saved artifact payload; for intents, returns full Worker result, files_read list, yielded nodes, and step-by-step tool trace to check whether exploration was thorough.',
       parameters: {
         type: 'object',
         properties: {
@@ -274,6 +311,7 @@ function buildHandlers(runtime) {
             nodes.push({
               id: fact.id,
               kind: 'fact',
+              category: fact.category ?? 'general',
               summary: fact.summary,
               detail: truncate(String(fact.detail ?? ''), 32_000),
               confidence: fact.confidence,
@@ -325,7 +363,6 @@ function buildHandlers(runtime) {
               status: intent.status,
               priority: intent.priority,
               parent_ids: intent.parentIds ?? [],
-              asset_ids: intent.assetIds ?? [],
               attempts: intent.attempts ?? 0,
               result: intent.result ?? null,
               files_read_count: intent.filesReadCount ?? (intent.filesRead?.length ?? 0),
@@ -358,24 +395,6 @@ function buildHandlers(runtime) {
             })
             continue
           }
-          if (Object.hasOwn(store.state.assets ?? {}, nodeId)) {
-            const asset = store.state.assets[nodeId]
-            const coveringIntents = Object.values(store.state.intents ?? {})
-              .filter((i) => (i.assetIds ?? []).includes(nodeId))
-              .map((i) => ({ id: i.id, summary: i.summary, status: i.status, files_read_count: i.filesReadCount ?? (i.filesRead?.length ?? 0) }))
-            nodes.push({
-              id: asset.id,
-              kind: 'asset',
-              type: asset.type,
-              value: asset.value,
-              auth: asset.auth ?? null,
-              source_file: asset.sourceFile ?? null,
-              note: asset.note ?? '',
-              discovered_by_intent_id: asset.discoveredByIntentId ?? null,
-              covering_intents: coveringIntents,
-            })
-            continue
-          }
           const goal = (store.state.goals ?? []).find((g) => g.id === nodeId)
           if (goal) {
             nodes.push({ ...goal, kind: 'goal' })
@@ -387,12 +406,13 @@ function buildHandlers(runtime) {
       },
     },
     list_facts: {
-      description: 'Search and paginate recorded facts (newest first) with detail previews. Use node_detail(id) to read a fact\'s full un-truncated detail or underlying evidence payload.',
+      description: 'Search and paginate all recorded facts (including pinned anchor_facts and facts inside folded cold_branches, newest first) with detail previews. Use node_detail(id) to read a fact\'s full un-truncated detail or underlying evidence payload.',
       parameters: {
         type: 'object',
         properties: {
           q: { type: 'string', description: 'Optional case-insensitive keyword filter matching summary or detail.' },
           intent_id: { type: 'string', description: 'Optional filter by producing intent id.' },
+          category: { type: 'string', enum: FACT_CATEGORIES, description: 'Optional filter by fact category (attack_surface, candidate_sink, dead_end, general).' },
           limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Page size (default 20, max 100).' },
           offset: { type: 'integer', minimum: 0, description: 'Zero-based pagination offset (default 0).' },
         },
@@ -401,17 +421,26 @@ function buildHandlers(runtime) {
       run: async (args = {}) => {
         const query = String(args.q ?? '').trim().toLowerCase()
         const filterIntent = String(args.intent_id ?? '').trim()
+        const filterCategory = typeof args.category === 'string' && args.category.trim() ? args.category.trim().toLowerCase() : ''
         const limit = Math.min(100, Math.max(1, Math.trunc(Number(args.limit ?? 20)) || 20))
         const offset = Math.max(0, Math.trunc(Number(args.offset ?? 0)) || 0)
+        const { foldedFactIds } = computeColdGraph(
+          store.state,
+          service?.coldDebounceRounds !== undefined ? service.coldDebounceRounds : service?.config?.coldDebounceRounds,
+        )
         const matched = Object.values(store.state.facts ?? {})
           .filter((fact) => {
             if (filterIntent && fact.intentId !== filterIntent) return false
+            if (filterCategory && (fact.category ?? 'general') !== filterCategory) return false
             if (!query) return true
             const hay = `${fact.summary ?? ''}\n${fact.detail ?? ''}`.toLowerCase()
             return hay.includes(query)
           })
           .reverse()
-        const slice = matched.slice(offset, offset + limit).map((fact) => compactFactForPlanner(fact, 800))
+        const slice = matched.slice(offset, offset + limit).map((fact) => ({
+          ...compactFactForPlanner(fact, 800),
+          ...(foldedFactIds.has(fact.id) ? { folded: true } : {}),
+        }))
         return {
           total: matched.length,
           offset,
@@ -420,17 +449,6 @@ function buildHandlers(runtime) {
           facts: slice,
         }
       },
-    },
-    list_untested_assets: {
-      description: 'List registered external/unauthenticated entrypoints (assets) that have not yet been audited by any intent via asset_ids, along with overall entrypoint coverage counts. Pure internal utility libraries and admin/auth_required endpoints are excluded by default unless include_authenticated=true.',
-      parameters: {
-        type: 'object',
-        properties: {
-          include_authenticated: { type: 'boolean', description: 'Include auth_required/admin entrypoints in the coverage denominator (default false).' },
-        },
-        additionalProperties: false,
-      },
-      run: async (args = {}) => entrypointCoverage(store.state, { includeAuthenticated: Boolean(args.include_authenticated) }),
     },
     update_notes: {
       description: 'Persist Planner working memory across rounds (active hypotheses, multi-step chains, dead-ends). Replaces the previous notes.',
@@ -617,8 +635,8 @@ function buildHandlers(runtime) {
           container: matched.name,
           service: matched.service,
           code: res.code,
-          stdout: res.stdout,
-          stderr: res.stderr,
+          stdout: redactSecrets(String(res.stdout ?? '')),
+          stderr: redactSecrets(String(res.stderr ?? '')),
         }
       },
     },
@@ -695,9 +713,6 @@ function buildHandlers(runtime) {
             runCmd: runDocker,
             signal: runtime.signal,
           })
-          for (const url of endpoints) {
-            await addAsset(store, { type: 'service', value: url, note: 'Docker target environment' })
-          }
           const envState = await updateEnvironment(store, {
             status: 'ready',
             composeProject,
@@ -886,7 +901,7 @@ function buildHandlers(runtime) {
       },
     },
     add_intent: {
-      description: 'Add one or more concrete intents. Each intent needs summary, optional parent_ids (facts/findings only), asset_ids, and priority. Workers can install and use tools directly via run_command.',
+      description: 'Add one or more concrete intents. Each intent needs summary, optional parent_ids (facts/findings only), and priority. Workers can install and use tools directly via run_command.',
       parameters: {
         type: 'object',
         properties: {
@@ -898,7 +913,6 @@ function buildHandlers(runtime) {
               properties: {
                 summary: { type: 'string' },
                 parent_ids: { type: 'array', items: { type: 'string' } },
-                asset_ids: { type: 'array', items: { type: 'string' } },
                 priority: { type: 'integer' },
               },
               required: ['summary'],
@@ -920,17 +934,13 @@ function buildHandlers(runtime) {
       },
     },
     prove_goal: {
-      description: 'Mark a goal met and end the task. Call only after all verifications settle AND either the specific narrow target requested by the user is proven or you have synthesized cross-intent clues across completed intents/facts/findings, traced all registered external/unauthenticated entrypoints thoroughly, and genuinely exhausted high-value attack surfaces and chains. Do not call merely because the current wave of intents finished.',
+      description: 'Mark a goal met and end the task. Call only after all verifications settle AND either the specific narrow target requested by the user is proven or you have synthesized cross-intent clues across completed intents/facts/findings, traced all external/unauthenticated entrypoints thoroughly, and genuinely exhausted high-value attack surfaces and chains. Do not call merely because the current wave of intents finished.',
       parameters: {
         type: 'object',
         properties: {
           goal_id: { type: 'string' },
           evidence_id: { type: 'string' },
           reason: { type: 'string' },
-          confirm_untested: {
-            type: 'boolean',
-            description: 'Optional override when registered external/unauthenticated entrypoints remain untested: set true ONLY after inspecting list_untested_assets and explaining in reason why those remaining items are out-of-scope, unreachable, or already covered.',
-          },
         },
         required: ['goal_id', 'evidence_id', 'reason'],
       },
@@ -949,16 +959,6 @@ function buildHandlers(runtime) {
             `cannot prove_goal while ${ids.length} finding(s) are still awaiting independent Verifier rating (${ids.join(', ')}); wait for all Verifiers to settle before calling prove_goal`,
           )
         }
-        const coverage = entrypointCoverage(store.state)
-        if (coverage.untested_count > 0 && !args.confirm_untested) {
-          const preview = coverage.untested
-            .slice(0, 8)
-            .map((a) => `${a.id} (${a.value}${a.source_file ? ` @ ${a.source_file}` : ''}${a.auth ? ` [${a.auth}]` : ''})`)
-            .join('; ')
-          throw new Error(
-            `cannot prove_goal yet: ${coverage.untested_count} registered external/unauthenticated entrypoint(s) have not been covered by any intent via asset_ids (${preview}). Dispatch follow-up add_intent(..., asset_ids: [...]) to trace these external/unauthenticated entrypoints thoroughly, or pass confirm_untested=true with a justification in reason if they are out-of-scope or already audited.`,
-          )
-        }
         return proveGoal(store, {
           goalId: args.goal_id,
           evidenceId: args.evidence_id,
@@ -967,13 +967,11 @@ function buildHandlers(runtime) {
       },
     },
     get_intent: {
-      description: 'Return the current intent, task context, referenced assets, and upstream parent facts/findings.',
+      description: 'Return the current intent, task context, and upstream parent facts/findings.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       run: async () => {
         const intent = store.state.intents[intentId]
         if (!intent) throw new Error(`intent not found: ${intentId}`)
-        const assetIdSet = new Set(intent.assetIds ?? [])
-        const assets = Object.values(store.state.assets).filter((asset) => assetIdSet.has(asset.id))
         const parents = (intent.parentIds ?? [])
           .map((id) => {
             if (store.state.facts[id]) return store.state.facts[id]
@@ -985,7 +983,6 @@ function buildHandlers(runtime) {
           .filter(Boolean)
         return {
           intent,
-          assets,
           parents,
           task: {
             goal: store.state.goal,
@@ -1074,7 +1071,7 @@ function buildHandlers(runtime) {
       },
     },
     http_request: {
-      description: 'HTTP(S) request to an in-scope host. Redirects are checked against scope on every hop.',
+      description: 'HTTP(S) request to an in-scope host. Redirects are checked against scope on every hop; set follow_redirects=false to inspect 3xx Location/Set-Cookie headers directly, or pass body_base64 for binary payloads.',
       parameters: {
         type: 'object',
         properties: {
@@ -1082,6 +1079,8 @@ function buildHandlers(runtime) {
           method: { type: 'string' },
           headers: { type: 'object', additionalProperties: { type: 'string' } },
           body: { type: 'string' },
+          body_base64: { type: 'string', description: 'Optional base64-encoded binary request body (mutually exclusive with body).' },
+          follow_redirects: { type: 'boolean', description: 'Whether to follow 3xx redirects up to 5 hops (default true). Set false to stop at the first 3xx response.' },
           timeout_ms: { type: 'integer' },
         },
         required: ['url'],
@@ -1096,6 +1095,8 @@ function buildHandlers(runtime) {
           method: args.method ?? 'GET',
           headers: isPlainObject(args.headers) ? args.headers : {},
           body: args.body,
+          bodyBase64: args.body_base64,
+          followRedirects: args.follow_redirects !== false,
           scope,
           signal: runtime.signal,
           timeoutMs: clampTimeout(args.timeout_ms, service.config.httpTimeoutMs),
@@ -1158,37 +1159,23 @@ function buildHandlers(runtime) {
       },
     },
     add_fact: {
-      description: 'Record an observed fact. Observed facts should cite evidence ids when available.',
+      description: 'Record an observed fact incrementally as soon as you establish it. Tag global route tables/auth middleware rules as category="attack_surface" and un-unlocked high-impact sinks/primitives as category="candidate_sink" so they stay permanently pinned across Planner rounds; tag confirmed closed paths as category="dead_end".',
       parameters: {
         type: 'object',
         properties: {
           summary: { type: 'string' },
           detail: { type: 'string' },
+          category: {
+            type: 'string',
+            enum: FACT_CATEGORIES,
+            description: 'Optional semantic role: "attack_surface" (pinned route/auth boundary map), "candidate_sink" (pinned high-impact sink or primitive awaiting an auth-bypass/chain), "dead_end" (confirmed closed avenue eligible for cold folding), or "general" (default).',
+          },
           confidence: { type: 'string', enum: ['observed', 'inferred'] },
           evidence_ids: { type: 'array', items: { type: 'string' } },
         },
         required: ['summary'],
       },
       run: async (args) => addFact(store, args, intentId),
-    },
-    add_asset: {
-      description: 'Register an in-scope asset or external code entrypoint (HTTP route/group, webhook, callback, upload/parser endpoint, WS/RPC service). Do not register pure internal utility/helper libraries that have no external entry surface.',
-      parameters: {
-        type: 'object',
-        properties: {
-          type: { type: 'string', description: 'Asset kind, e.g. "entrypoint" for external/unauthenticated code routes or handlers, "url", "webhook", "service", or "host".' },
-          value: { type: 'string', description: 'Canonical route, URL, or endpoint identifier (e.g. "POST /api/v1/public/upload" or "http://127.0.0.1:8000/webhook").' },
-          auth: {
-            type: 'string',
-            enum: ['unauth', 'partial', 'auth_required', 'admin', 'unknown'],
-            description: 'Authentication boundary level: "unauth" (no login/token needed), "partial" (weak/optional token, public registration, webhook/callback signature), "auth_required" (ordinary authenticated user), "admin" (privileged admin only).',
-          },
-          source_file: { type: 'string', description: 'Relative path inside task_dir implementing this entrypoint (e.g. "app/routers/public.py").' },
-          note: { type: 'string', description: 'Concise note on parameters, middleware exemptions, or downstream sinks.' },
-        },
-        required: ['value'],
-      },
-      run: async (args) => addAsset(store, args, intentId),
     },
     report_finding: {
       description: 'Report a candidate or confirmed vulnerability finding with supporting evidence_ids, fact_ids, repro steps, and optional structured metadata in report (including poc_path if a PoC file was saved). Automatically deduplicates matching findings. report_markdown is optional during discovery (an independent Verifier authors the final verified report); if provided inline, it is strictly validated.',
@@ -1421,26 +1408,55 @@ function terminate(child) {
   }
 }
 
-async function httpRequest({ url, method, headers, body, scope, signal, timeoutMs }) {
+async function httpRequest({ url, method, headers, body, bodyBase64, followRedirects = true, scope, signal, timeoutMs }) {
+  if (body !== undefined && bodyBase64 !== undefined) {
+    throw new Error('http_request accepts either body or body_base64, not both')
+  }
+  let requestBody
+  if (bodyBase64 !== undefined) {
+    if (typeof bodyBase64 !== 'string') throw new Error('body_base64 must be a base64 string')
+    const cleaned = bodyBase64.replace(/\s+/g, '')
+    if (cleaned.length > 0 && !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(cleaned)) {
+      throw new Error('body_base64 is not valid base64')
+    }
+    const decoded = Buffer.from(cleaned, 'base64')
+    if (decoded.length > MAX_WRITE_BYTES) {
+      throw new Error(`decoded body_base64 too large (${decoded.length} bytes; max ${MAX_WRITE_BYTES})`)
+    }
+    requestBody = decoded
+  } else if (body !== undefined) {
+    requestBody = String(body)
+  }
+
   let current = new URL(url)
   assertInScope(current, scope)
   const controller = new AbortController()
   const onAbort = () => controller.abort()
   signal?.addEventListener('abort', onAbort, { once: true })
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const redirects = []
   try {
     for (let hop = 0; hop <= 5; hop += 1) {
       throwIfAborted(signal)
       const response = await fetch(current, {
         method: String(method).toUpperCase(),
         headers,
-        body: body === undefined ? undefined : String(body),
+        body: requestBody,
         redirect: 'manual',
         signal: controller.signal,
       })
-      if (response.status >= 300 && response.status < 400) {
+      const setCookie = typeof response.headers.getSetCookie === 'function'
+        ? response.headers.getSetCookie().map((item) => redactSecrets(item))
+        : []
+      if (response.status >= 300 && response.status < 400 && followRedirects) {
         const location = response.headers.get('location')
         if (!location) throw new Error(`redirect ${response.status} without location`)
+        redirects.push({
+          status: response.status,
+          url: current.toString(),
+          location,
+          ...(setCookie.length ? { set_cookie: setCookie } : {}),
+        })
         current = new URL(location, current)
         assertInScope(current, scope)
         continue
@@ -1451,6 +1467,8 @@ async function httpRequest({ url, method, headers, body, scope, signal, timeoutM
         status: response.status,
         url: current.toString(),
         headers: Object.fromEntries(response.headers.entries()),
+        ...(setCookie.length ? { set_cookie: setCookie } : {}),
+        ...(redirects.length ? { redirects } : {}),
         body: redactSecrets(text),
         truncated: raw.length > MAX_HTTP_BYTES,
       }
@@ -1501,7 +1519,8 @@ function summarizeArgs(name, args) {
   if (name === 'write_file') return { path: args.path, bytes: String(args.content ?? '').length }
   if (name === 'record_evidence') return { summary: truncate(String(args.summary ?? ''), 120), kind: args.kind }
   if (name === 'run_command') return { argv: (args.args ?? []).slice(0, 8) }
-  if (name === 'http_request') return { method: args.method, url: truncate(String(args.url ?? ''), 200) }
+  if (name === 'http_request') return { method: args.method, url: truncate(String(args.url ?? ''), 200), ...(args.follow_redirects === false ? { follow_redirects: false } : {}) }
+  if (name === 'docker_logs') return { container: args.container, ...(args.tail != null ? { tail: args.tail } : {}) }
   if (name === 'add_intent') return { count: Array.isArray(args.intents) ? args.intents.length : 0 }
   return truncate(JSON.stringify(args), 300)
 }

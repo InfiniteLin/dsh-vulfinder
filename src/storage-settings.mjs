@@ -5,6 +5,7 @@ import { atomicWriteJson } from './util.mjs'
 import { normalizeWorkerLimit } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
 import { normalizeVerifyMinScore } from './verify-threshold.mjs'
+import { normalizeRuntimePolicy } from './runtime-policy.mjs'
 
 const managers = new Map()
 const key = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
@@ -40,6 +41,19 @@ export class StorageSettings {
       defaultWorkerLimit: normalizeWorkerLimit(config.defaultWorkerLimit),
       defaultRoleModels: normalizeRoleModels(config.defaultRoleModels),
       defaultVerifyMinScore: normalizeVerifyMinScore(config.defaultVerifyMinScore),
+      defaultRuntimePolicy: normalizeRuntimePolicy(config.defaultRuntimePolicy),
+    }
+  }
+
+  _serialize(previous, overrides = {}) {
+    return {
+      version: 1,
+      storageDir: overrides.storageDir ?? previous.storageDir,
+      storageRoots: overrides.storageRoots ?? previous.storageRoots,
+      defaultWorkerLimit: Object.hasOwn(overrides, 'defaultWorkerLimit') ? overrides.defaultWorkerLimit : previous.defaultWorkerLimit,
+      defaultRoleModels: overrides.defaultRoleModels ?? previous.defaultRoleModels,
+      defaultVerifyMinScore: Object.hasOwn(overrides, 'defaultVerifyMinScore') ? overrides.defaultVerifyMinScore : previous.defaultVerifyMinScore,
+      defaultRuntimePolicy: overrides.defaultRuntimePolicy ?? previous.defaultRuntimePolicy,
     }
   }
 
@@ -64,13 +78,10 @@ export class StorageSettings {
         created = true
       } catch (error) { throw new Error(`目录无法创建或写入：${error.message}`) }
       finally { if (created) await unlink(probe) }
-      await atomicWriteJson(this.file, {
-        version: 1, storageDir,
+      await atomicWriteJson(this.file, this._serialize(previous, {
+        storageDir,
         storageRoots: unique([...previous.storageRoots, storageDir]),
-        defaultWorkerLimit: previous.defaultWorkerLimit,
-        defaultRoleModels: previous.defaultRoleModels,
-        defaultVerifyMinScore: previous.defaultVerifyMinScore,
-      })
+      }))
       return this.get()
     })
     this.writes = operation.catch(() => {})
@@ -93,12 +104,7 @@ export class StorageSettings {
     const limit = normalizeWorkerLimit(input)
     const operation = this.writes.then(async () => {
       const previous = await this.get()
-      await atomicWriteJson(this.file, {
-        version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
-        defaultWorkerLimit: limit,
-        defaultRoleModels: previous.defaultRoleModels,
-        defaultVerifyMinScore: previous.defaultVerifyMinScore,
-      })
+      await atomicWriteJson(this.file, this._serialize(previous, { defaultWorkerLimit: limit }))
       return this.get()
     })
     this.writes = operation.catch(() => {})
@@ -109,12 +115,7 @@ export class StorageSettings {
     const roleModels = normalizeRoleModels(input)
     const operation = this.writes.then(async () => {
       const previous = await this.get()
-      await atomicWriteJson(this.file, {
-        version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
-        defaultWorkerLimit: previous.defaultWorkerLimit,
-        defaultRoleModels: roleModels,
-        defaultVerifyMinScore: previous.defaultVerifyMinScore,
-      })
+      await atomicWriteJson(this.file, this._serialize(previous, { defaultRoleModels: roleModels }))
       return this.get()
     })
     this.writes = operation.catch(() => {})
@@ -125,12 +126,18 @@ export class StorageSettings {
     const score = normalizeVerifyMinScore(input)
     const operation = this.writes.then(async () => {
       const previous = await this.get()
-      await atomicWriteJson(this.file, {
-        version: 1, storageDir: previous.storageDir, storageRoots: previous.storageRoots,
-        defaultWorkerLimit: previous.defaultWorkerLimit,
-        defaultRoleModels: previous.defaultRoleModels,
-        defaultVerifyMinScore: score,
-      })
+      await atomicWriteJson(this.file, this._serialize(previous, { defaultVerifyMinScore: score }))
+      return this.get()
+    })
+    this.writes = operation.catch(() => {})
+    return operation
+  }
+
+  saveDefaultRuntimePolicy(input) {
+    const runtimePolicy = normalizeRuntimePolicy(input)
+    const operation = this.writes.then(async () => {
+      const previous = await this.get()
+      await atomicWriteJson(this.file, this._serialize(previous, { defaultRuntimePolicy: runtimePolicy }))
       return this.get()
     })
     this.writes = operation.catch(() => {})

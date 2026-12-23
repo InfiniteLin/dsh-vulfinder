@@ -18,14 +18,14 @@
   - **Planner（策略规划）**：维护持久化意图图（Intent Graph），按深度优先策略动态拆解审计与测试方向，持续复用会话并仅接收增量事件。
   - **Builder（靶场构建）**：针对本地源码或任务包，自动在隔离的 Docker 容器中构建并启动目标应用，严格绑定 `127.0.0.1` 回环地址并验证 HTTP 就绪状态。
   - **Worker（并发审计与取证）**：并发执行具体调查意图，自主读写只读源码、发起受控 HTTP 请求、编写测试脚本并沉淀内容寻址证据。
-  - **Verifier（独立复核与报告）**：在干净上下文中以怀疑视角独立复现漏洞，自动剔除误报与幻觉，依据 CVSS 3.1 计算评级并生成完整 Markdown 漏洞报告与独立 PoC。
+  - **Verifier（独立复核与报告）** 给出自动复核记录。系统可能误判，复核结果仍需人工核实。
 - **可视化漏洞控制台**
   - 内置 DSH 右侧边栏 **「漏洞控制台」**，同时支持在独立浏览器窗口打开（`/vulfinder/app`）。
   - 提供交互式**意图因果图**（目标 → 意图 → 事实 → 漏洞发现）、发现列表、报告预览与 Markdown 下载、宿主 Agent 会话树、任务搜索切换与一键终止。
 - **灵活的运行时配置**
   - 在控制台设置面板中随时调整 **Worker / Verifier 并发上限**（默认 `3`，可设为「不设上限」）与**自动复核阈值**（默认 CVSS `4.0`，按预估分值过滤低危以节省复核开销）。
   - 支持为 **Planner / Worker / Verifier / Builder** 分别指定不同的宿主模型。
-  - 支持自定义**任务产物存储根目录**，以及安全终止或删除历史任务。
+  - 支持自定义**任务产物存储根目录**、查看文件占用和将任务移入回收站。
 - **工程级可靠性与隔离**
   - 零第三方运行时依赖（Node.js >= 22 原生实现）。
   - 单写者文件锁（`owner.lock`）防并发冲突，支持损坏快照的事件日志重放与崩溃恢复。
@@ -140,8 +140,11 @@ dsh plugin add <path-to>/dsh-vulfinder
 - **任务产物保存位置**：自定义存储根目录（例如 `D:\Vulfinder`），保存前自动校验写权限，立即对新任务生效且重启保留。
 - **Worker 并发上限**：设置正整数或勾选「不设上限」（默认 `3`，同时约束 Verifier 队列并发），支持即时生效并保存为新任务默认值。
 - **自动复核阈值**：设置自动派发 Verifier 的最低预估 CVSS 3.1 分值（默认 `4.0`，范围 `0–10`，`0` 表示全部自动复核）；低于阈值的条目可在发现列表按需手动触发复核。
+- **运行策略**：配置单意图探索步数上限（默认 `200`，可不设上限）、临终收尾宽限时长（默认 `120s`）与冷分支折叠轮次（默认 `3` 轮），支持即时生效并保存为默认值。
 - **分角色模型配置**：为 Planner、Worker、Verifier、Builder 单独选择宿主可用模型（留空则继承宿主默认模型）。
-- **终止与删除任务**：可在控制台一键停止选中任务及其子会话（保留记录与报告），或通过删除确认弹窗安全移除不再需要的任务及其磁盘产物目录。
+- **终止与移入回收站**　终止后任务仍在列表中。确认移入回收站后，任务从列表移除，整个任务目录移至原存储根目录的 `.trash/`。文件仍占用磁盘空间，外部工作区和会话历史会保留。
+- **存储占用**　在「设置 → 存储」选择已登记的目录，点击「统计存储占用」。页面分别列出任务文件和回收文件的大小。保留提醒只在查看统计时显示，以回收目录最后修改时间为准，默认 30 天，不会自动移除文件。
+- **用量**　在「设置 → 任务」查看本轮时间预算、累计调用次数和已上报的 Token 数量。历史任务缺少计时信息时不推算已有用量。费用以账单为准。
 
 ---
 
@@ -154,15 +157,17 @@ dsh plugin add <path-to>/dsh-vulfinder
   - `run_command` 直接以 `argv` 数组执行，不经过 shell，受超时、100 KB 输出上限与 `AbortSignal` 约束，并对输出中的常见密钥/Token 模式做轻量脱敏。
 - **Docker 隔离与防泄漏**：Builder 仅允许将容器端口发布到 `127.0.0.1`，禁止暴露至 `0.0.0.0`；所有任务容器、网络与卷均自动注入 `vulfinder.task` 标签并在任务结束时自动清理。
 - **角色权限双层隔离**：子 Agent 仅注册本角色工具，且在工具执行层（`ToolRuntime`）再次校验角色权限，拒绝越权调用。
-- **时间预算（可选）**：默认不限制任务总时长（`maxSeconds: null`）；若显式配置了 `maxSeconds`，超时后自动进入 `paused_budget` 并等待人工确认，不会自动恢复。
+- **时间预算**　每轮默认 90 分钟，已有显式配置优先。计时从本轮开始，超时后在预算检查时进入 `paused_budget`，等待人工决定。该限额不代表累计运行时间或费用上限。
 
 ---
 
 ## 产物目录结构
 
 ```text
+<defaultDir>/
+  console-settings.json           # 保存设置和历史根目录，切换存储位置后仍留在默认目录
 <storageDir>/
-  console-settings.json           # 控制台持久化设置（存储路径、默认并发、分角色模型）
+  .trash/                         # 已移出列表的任务，保留在各自原来的存储位置
   tasks/<task-id>/
     state.json                    # 任务图快照
     events.jsonl                  # 追加式事件日志（支持崩溃重放恢复）
@@ -181,7 +186,7 @@ dsh plugin add <path-to>/dsh-vulfinder
 
 ### 运行单元测试与集成测试
 
-插件内置 122 项测试（使用 Node.js 原生测试运行器，无需额外安装依赖）：
+插件使用 Node.js 原生测试运行器，测试数量以当次输出为准。
 
 ```bash
 npm test
@@ -239,13 +244,17 @@ node scripts/cli.mjs list --dir .vulfinder
 | `GET /vulfinder/api/verification-report?taskId=&findingId=` | 读取独立复核报告（附加 `&download=1` 下载 `.md`） |
 | `GET /vulfinder/api/models` | 查询宿主可用模型目录 |
 | `GET /vulfinder/api/settings` | 读取存储目录、默认并发、复核阈值与分角色模型设置 |
+| `GET /vulfinder/api/storage-usage` | 按已登记的目录序号读取文件大小统计和最近修改的回收记录，仅在用户请求时统计 |
 | `POST /vulfinder/api/settings` | 修改新任务的产物存储根目录 |
 | `POST /vulfinder/api/config` | 修改任务或默认的 Worker 并发上限 |
 | `POST /vulfinder/api/verify-threshold` | 修改任务或默认的自动复核 CVSS 阈值 |
+| `POST /vulfinder/api/runtime-policy` | 修改任务或默认的运行策略（探索步数上限、收尾宽限、冷分支折叠） |
 | `POST /vulfinder/api/verify` | 手动为单条漏洞发现派发独立复核 |
 | `POST /vulfinder/api/role-models` | 修改任务或默认的分角色模型配置 |
+| `POST /vulfinder/api/pause` | 暂停指定任务 |
+| `POST /vulfinder/api/resume` | 恢复已暂停的任务 |
 | `POST /vulfinder/api/cancel` | 终止指定任务并清理关联会话 |
-| `POST /vulfinder/api/delete` | 终止并删除指定任务及其产物目录 |
+| `POST /vulfinder/api/delete` | 终止并将任务目录移至原存储根目录的 `.trash/`，保留磁盘文件 |
 | `GET /vulfinder/health` | 插件存活检查 |
 
 ---

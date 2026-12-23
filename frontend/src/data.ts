@@ -1,4 +1,4 @@
-import type { DataSource, HostModelsCatalog, RoleModels, Snapshot, StorageSettings } from "./types";
+import type { DataSource, HostModelsCatalog, RoleModels, RuntimePolicy, Snapshot, StorageSettings } from "./types";
 
 const stamp = "2026-12-05T10:24:00Z";
 export const demoSnapshot: Snapshot = {
@@ -141,10 +141,13 @@ export const demoSnapshot: Snapshot = {
   stats: { agentRuns: 4, toolCalls: 27 },
 };
 const cancelledDemoTasks = new Set<string>();
+const pausedDemoTasks = new Set<string>();
+const resumedDemoTasks = new Set<string>();
 const deletedDemoTasks = new Set<string>();
 const demoWorkerLimits = new Map<string, number | null>();
 const demoRoleModelsByTask = new Map<string, RoleModels>();
 const demoVerifyMinScoreByTask = new Map<string, number>();
+const demoRuntimePolicyByTask = new Map<string, RuntimePolicy>();
 const demoForcedVerifications = new Set<string>();
 const demoModelsCatalog: HostModelsCatalog = {
   available: true,
@@ -158,16 +161,33 @@ function scenario(id: string): Snapshot {
   const base = baseScenario(id);
   const withLimit = demoWorkerLimits.has(id) ? { ...base, workerLimit: demoWorkerLimits.get(id)! } : base;
   const withModels = demoRoleModelsByTask.has(id) ? { ...withLimit, roleModels: demoRoleModelsByTask.get(id)! } : withLimit;
-  const withThreshold = { ...withModels, verifyMinScore: demoVerifyMinScoreByTask.get(id) ?? demoSettings.defaultVerifyMinScore ?? 4.0 };
+  const withThreshold = {
+    ...withModels,
+    verifyMinScore: demoVerifyMinScoreByTask.get(id) ?? demoSettings.defaultVerifyMinScore ?? 4.0,
+    runtimePolicy: demoRuntimePolicyByTask.get(id) ?? demoSettings.defaultRuntimePolicy ?? {
+      maxWorkerExploreSteps: 200,
+      workerWrapupGraceSeconds: 120,
+      coldDebounceRounds: 3,
+    },
+  };
   const snapshot = {
     ...withThreshold,
     findings: withThreshold.findings.map(f => demoForcedVerifications.has(`${id}:${f.id}`)
       ? { ...f, verification: { ...(f.verification ?? {}), status: "verifying" as const } }
       : f),
   };
-  if (!cancelledDemoTasks.has(id)) return snapshot;
-  return { ...snapshot, status: "cancelled", terminationStatus: "complete", active: false, reason: "cancelled_by_user", activeAgents: [], workerQueueDepth: 0,
-    intents: snapshot.intents.map(intent => ["pending", "running"].includes(intent.status) ? { ...intent, status: "cancelled" } : intent) };
+  if (cancelledDemoTasks.has(id)) {
+    return { ...snapshot, status: "cancelled", terminationStatus: "complete", active: false, reason: "cancelled_by_user", activeAgents: [], workerQueueDepth: 0,
+      intents: snapshot.intents.map(intent => ["pending", "running"].includes(intent.status) ? { ...intent, status: "cancelled" } : intent) };
+  }
+  if (pausedDemoTasks.has(id)) {
+    return { ...snapshot, status: "paused", active: false, reason: "paused_by_user", activeAgents: [],
+      intents: snapshot.intents.map(intent => intent.status === "running" ? { ...intent, status: "pending" } : intent) };
+  }
+  if (resumedDemoTasks.has(id) && snapshot.status !== "running") {
+    return { ...snapshot, status: "running", active: true, reason: null, goalMet: false };
+  }
+  return snapshot;
 }
 function baseScenario(id: string): Snapshot {
   const copy = structuredClone(demoSnapshot);
@@ -216,6 +236,11 @@ let demoSettings: StorageSettings = {
   defaultWorkerLimit: 3,
   defaultRoleModels: { planner: null, worker: null, verifier: null, builder: null },
   defaultVerifyMinScore: 4.0,
+  defaultRuntimePolicy: {
+    maxWorkerExploreSteps: 200,
+    workerWrapupGraceSeconds: 120,
+    coldDebounceRounds: 3,
+  },
   storageDir: "D:\\Vulfinder",
   tasksDir: "D:\\Vulfinder\\tasks",
   defaultDir: "D:\\Vulfinder",
@@ -238,6 +263,12 @@ export const demoSource: DataSource = {
     if (taskId) demoVerifyMinScoreByTask.set(taskId, verifyMinScore);
     return { verifyMinScore, defaultVerifyMinScore: verifyMinScore, appliedToTask: Boolean(taskId) };
   },
+  async configureRuntimePolicy(taskId, runtimePolicy) {
+    const next = structuredClone(runtimePolicy);
+    demoSettings = { ...demoSettings, defaultRuntimePolicy: next };
+    if (taskId) demoRuntimePolicyByTask.set(taskId, next);
+    return { runtimePolicy: next, defaultRuntimePolicy: next, appliedToTask: Boolean(taskId) };
+  },
   async verifyFinding(taskId, findingId) {
     demoForcedVerifications.add(`${taskId}:${findingId}`);
     return { findingId, status: "verifying", queued: false };
@@ -247,7 +278,20 @@ export const demoSource: DataSource = {
     if (taskId) demoWorkerLimits.set(taskId, workerLimit);
     return { workerLimit, defaultWorkerLimit: workerLimit, appliedToTask: Boolean(taskId) };
   },
+  async pause(taskId) {
+    resumedDemoTasks.delete(taskId);
+    pausedDemoTasks.add(taskId);
+    return { taskId, status: scenario(taskId).status };
+  },
+  async resume(taskId) {
+    cancelledDemoTasks.delete(taskId);
+    pausedDemoTasks.delete(taskId);
+    resumedDemoTasks.add(taskId);
+    return { taskId, status: scenario(taskId).status };
+  },
   async cancel(taskId) {
+    pausedDemoTasks.delete(taskId);
+    resumedDemoTasks.delete(taskId);
     const current = scenario(taskId);
     if (current.status !== "done") cancelledDemoTasks.add(taskId);
     return { taskId, status: scenario(taskId).status };
@@ -282,6 +326,17 @@ export const demoSource: DataSource = {
   },
   async settings() {
     return structuredClone(demoSettings);
+  },
+  async storageUsage(index) {
+    const now = Date.now();
+    return {
+      root: demoSettings.storageRoots[index],
+      measuredAt: now,
+      tasks: { count: 3, bytes: 12472832, partial: false },
+      trash: { count: 1, bytes: 602112, partial: false, records: [
+        { taskId: "demo-archive", modifiedAt: now - 45 * 86400000, bytes: 602112, partial: false },
+      ] },
+    };
   },
   async saveSettings(storageDir) {
     demoSettings = {
@@ -330,6 +385,19 @@ export const liveSource: DataSource = {
     }
     return body;
   },
+  async configureRuntimePolicy(taskId, runtimePolicy) {
+    const response = await fetch("/vulfinder/api/runtime-policy", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...(taskId ? { taskId } : {}), runtimePolicy, saveDefault: true }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!body || typeof body.runtimePolicy !== "object" || body.runtimePolicy === null) {
+      throw new Error("Harness 尚未加载新版运行策略配置接口，请重启后再保存。");
+    }
+    return body;
+  },
   async verifyFinding(taskId, findingId) {
     const response = await fetch("/vulfinder/api/verify", {
       method: "POST",
@@ -350,6 +418,26 @@ export const liveSource: DataSource = {
     if (!Object.hasOwn(body, "defaultWorkerLimit") || body.defaultWorkerLimit !== workerLimit || body.workerLimit !== workerLimit) {
       throw new Error("Harness 尚未加载新版并发设置接口，请重启后再保存。");
     }
+    return body;
+  },
+  async pause(taskId) {
+    const response = await fetch("/vulfinder/api/pause", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskId }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    return body;
+  },
+  async resume(taskId, hint) {
+    const response = await fetch("/vulfinder/api/resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskId, ...(hint ? { hint } : {}) }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
   },
   async cancel(taskId) {
@@ -397,6 +485,17 @@ export const liveSource: DataSource = {
   },
   settings(signal) {
     return get("/vulfinder/api/settings", signal);
+  },
+  async storageUsage(index, signal) {
+    const response = await fetch("/vulfinder/api/storage-usage?index=" + index, {
+      headers: { "X-Storage-Summary": "1" }, signal, cache: "no-store",
+    });
+    if (!response.headers.get("content-type")?.includes("application/json")) {
+      throw new Error("当前服务未提供存储统计。");
+    }
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || "暂时无法统计存储用量。");
+    return body;
   },
   async saveSettings(storageDir) {
     const response = await fetch("/vulfinder/api/settings", {

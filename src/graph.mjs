@@ -11,6 +11,10 @@ export const INTENT_STATUSES = new Set([
   'cancelled',
 ])
 
+export const FACT_CATEGORIES = ['general', 'attack_surface', 'candidate_sink', 'dead_end']
+export const ANCHOR_FACT_CATEGORIES = new Set(['attack_surface', 'candidate_sink'])
+export const DEFAULT_COLD_DEBOUNCE_ROUNDS = 3
+
 export function normalizeSummary(summary) {
   return String(summary ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
 }
@@ -57,7 +61,6 @@ export async function addIntent(store, input = {}, origin = 'planner') {
     status: 'pending',
     priority: Number.isInteger(input.priority) && input.priority > 0 ? input.priority : 5,
     parentIds,
-    assetIds: Array.isArray(input.asset_ids ?? input.assetIds) ? (input.asset_ids ?? input.assetIds) : [],
     origin,
     attempts: 0,
     createdAt: nowIso(),
@@ -72,11 +75,14 @@ export async function addFact(store, input = {}, intentId = null) {
   if (!summary) throw new Error('fact summary is required')
   const evidenceIds = normalizeIds(input.evidence_ids ?? input.evidenceIds)
   for (const id of evidenceIds) assertEvidence(store.state, id)
+  const rawCategory = typeof input.category === 'string' ? input.category.trim().toLowerCase() : 'general'
+  const category = FACT_CATEGORIES.includes(rawCategory) ? rawCategory : 'general'
   const fact = {
     id: newId('fact'),
     kind: 'fact',
     summary,
     detail: String(input.detail ?? ''),
+    category,
     confidence: input.confidence === 'inferred' ? 'inferred' : 'observed',
     evidenceIds,
     intentId,
@@ -248,7 +254,7 @@ export async function updateFindingVerification(store, findingId, input = {}) {
   return store.state.findings[findingId]
 }
 
-export async function markFindingSkipped(store, findingId, { reason, threshold }) {
+export async function markFindingSkipped(store, findingId, { reason, threshold, triageReason = null }) {
   const existing = store.state.findings[findingId]
   if (!existing) throw new Error(`finding not found: ${findingId}`)
   const patch = {
@@ -257,6 +263,7 @@ export async function markFindingSkipped(store, findingId, { reason, threshold }
       status: 'skipped',
       notes: reason,
       threshold,
+      ...(triageReason ? { triageReason } : {}),
       skippedAt: nowIso(),
     },
   }
@@ -279,119 +286,6 @@ export async function updatePlannerNotes(store, notes) {
 export async function updateEnvironment(store, patch = {}) {
   await store.append({ type: 'environment_updated', payload: { patch } })
   return store.state.environment
-}
-
-const VALID_ASSET_AUTH = new Set(['unauth', 'partial', 'auth_required', 'admin', 'unknown'])
-
-function normalizeAssetAuth(raw) {
-  if (raw == null || raw === '') return null
-  const clean = String(raw).trim().toLowerCase()
-  return VALID_ASSET_AUTH.has(clean) ? clean : 'unknown'
-}
-
-export async function addAsset(store, input = {}, intentId = null) {
-  const value = String(input.value ?? input.name ?? '').trim()
-  if (!value) throw new Error('asset value is required')
-  const auth = normalizeAssetAuth(input.auth)
-  const sourceFile = input.source_file != null && String(input.source_file).trim()
-    ? String(input.source_file).trim().replace(/\\/g, '/').replace(/^\.\//, '')
-    : null
-  const note = String(input.note ?? '').trim()
-  const type = String(input.type ?? (sourceFile || auth ? 'entrypoint' : 'url')).trim() || 'url'
-
-  const existing = Object.values(store.state.assets).find((asset) => asset.value === value)
-  if (existing) {
-    const patch = {}
-    if (auth && existing.auth !== auth && (!existing.auth || existing.auth === 'unknown')) patch.auth = auth
-    if (sourceFile && !existing.sourceFile) patch.sourceFile = sourceFile
-    if (note && !existing.note) patch.note = note
-    if (type === 'entrypoint' && existing.type !== 'entrypoint') patch.type = 'entrypoint'
-    if (Object.keys(patch).length > 0) {
-      await store.append({ type: 'asset_updated', payload: { id: existing.id, patch } })
-      return store.state.assets[existing.id]
-    }
-    return existing
-  }
-  const asset = {
-    id: newId('asset'),
-    kind: 'asset',
-    type,
-    value,
-    ...(auth ? { auth } : {}),
-    ...(sourceFile ? { sourceFile } : {}),
-    note,
-    ...(intentId ? { discoveredByIntentId: intentId } : {}),
-    createdAt: nowIso(),
-  }
-  await store.append({ type: 'asset_added', payload: { asset } })
-  return asset
-}
-
-export function isTrackedEntrypointAsset(asset, { includeAuthenticated = false } = {}) {
-  if (!asset || typeof asset !== 'object') return false
-  if (asset.type === 'service' && asset.note === 'Docker target environment') return false
-  if ((asset.type === 'host' || asset.type === 'ip') && !asset.auth && !asset.sourceFile) return false
-  if (!includeAuthenticated && (asset.auth === 'auth_required' || asset.auth === 'admin')) return false
-  return true
-}
-
-export function entrypointCoverage(state, { includeAuthenticated = false } = {}) {
-  const allAssets = Object.values(state.assets ?? {})
-  const intents = Object.values(state.intents ?? {}).filter((intent) => intent.status !== 'cancelled')
-  const auditedIds = new Set()
-  const inProgressIds = new Set()
-  const failedIds = new Set()
-
-  for (const intent of intents) {
-    for (const assetId of intent.assetIds ?? []) {
-      if (intent.status === 'done') auditedIds.add(assetId)
-      else if (intent.status === 'pending' || intent.status === 'running') inProgressIds.add(assetId)
-      else if (intent.status === 'failed') failedIds.add(assetId)
-    }
-  }
-
-  const tracked = []
-  const untested = []
-  let auditedCount = 0
-  let inProgressCount = 0
-  let authenticatedSkippedCount = 0
-
-  for (const asset of allAssets) {
-    if (asset.type === 'service' && asset.note === 'Docker target environment') continue
-    if ((asset.type === 'host' || asset.type === 'ip') && !asset.auth && !asset.sourceFile) continue
-    if (!includeAuthenticated && (asset.auth === 'auth_required' || asset.auth === 'admin')) {
-      authenticatedSkippedCount += 1
-      continue
-    }
-    const summary = {
-      id: asset.id,
-      type: asset.type,
-      value: asset.value,
-      auth: asset.auth ?? null,
-      source_file: asset.sourceFile ?? null,
-      note: asset.note || null,
-    }
-    tracked.push(summary)
-    if (auditedIds.has(asset.id)) {
-      auditedCount += 1
-    } else if (inProgressIds.has(asset.id)) {
-      inProgressCount += 1
-    } else {
-      untested.push({
-        ...summary,
-        ...(failedIds.has(asset.id) ? { last_attempt: 'failed' } : {}),
-      })
-    }
-  }
-
-  return {
-    tracked_total: tracked.length,
-    audited: auditedCount,
-    in_progress: inProgressCount,
-    untested_count: untested.length,
-    authenticated_deprioritized: authenticatedSkippedCount,
-    untested,
-  }
 }
 
 export async function addEvidence(store, evidence) {
@@ -447,6 +341,7 @@ export function compactFactForPlanner(fact, detailCap = 500) {
   return {
     id: fact.id,
     summary: fact.summary,
+    ...(fact.category && fact.category !== 'general' ? { category: fact.category } : {}),
     ...(detail ? { detail: truncate(detail, detailCap) } : {}),
     ...(truncated ? { detail_truncated: true } : {}),
     confidence: fact.confidence,
@@ -455,15 +350,162 @@ export function compactFactForPlanner(fact, detailCap = 500) {
   }
 }
 
-export function graphOverview(state) {
+/**
+ * Pure structural hot/cold partition (inspired by ARTEX coldgraph.go, zero LLM cost).
+ *
+ * - Every live intent (`pending` / `running`) and every non-rejected finding keeps
+ *   its full upstream ancestor chain (`parentIds`, yielding `intentId`, supporting
+ *   `factIds`) in the hot set. Referencing a cold fact in a new intent's `parent_ids`
+ *   immediately revives that fact and its producing intent back into the hot region.
+ * - `attack_surface` and `candidate_sink` facts stay permanently pinned in `anchorFacts`.
+ * - Settled (`done` / `failed`) intents that are not hot and have been settled for at
+ *   least `coldDebounceRounds` Planner rounds fold into compact `coldBranches`, hiding
+ *   their non-anchor, unreferenced `general` / `dead_end` facts from the hot fact window
+ *   while keeping all underlying nodes 100% intact for `node_detail` and `list_facts`.
+ */
+export function computeColdGraph(state, coldDebounceRounds = undefined) {
+  const intents = Object.values(state.intents ?? {})
+  const facts = Object.values(state.facts ?? {})
+  const findings = Object.values(state.findings ?? {})
+  const currentRound = Number(state.stats?.plannerRounds ?? 0)
+  const rawDebounce = coldDebounceRounds !== undefined
+    ? coldDebounceRounds
+    : (state.runtimePolicy && Object.hasOwn(state.runtimePolicy, 'coldDebounceRounds')
+        ? state.runtimePolicy.coldDebounceRounds
+        : DEFAULT_COLD_DEBOUNCE_ROUNDS)
+  const foldingDisabled = rawDebounce === null
+  const debounce = foldingDisabled
+    ? Infinity
+    : Math.max(1, Number.isFinite(Number(rawDebounce)) ? Math.trunc(Number(rawDebounce)) : DEFAULT_COLD_DEBOUNCE_ROUNDS)
+
+  const referencedFacts = new Set(findings.flatMap((f) => f.factIds ?? []))
+  const anchorFacts = facts.filter((f) => ANCHOR_FACT_CATEGORIES.has(f.category))
+  const anchorFactIds = new Set(anchorFacts.map((f) => f.id))
+
+  const upstream = new Map()
+  const linkParent = (parentId, childId) => {
+    if (!parentId || !childId || parentId === childId) return
+    let set = upstream.get(childId)
+    if (!set) {
+      set = new Set()
+      upstream.set(childId, set)
+    }
+    set.add(parentId)
+  }
+
+  for (const intent of intents) {
+    for (const pid of intent.parentIds ?? []) linkParent(pid, intent.id)
+  }
+  for (const fact of facts) {
+    if (fact.intentId && state.intents?.[fact.intentId]) linkParent(fact.intentId, fact.id)
+  }
+  for (const finding of findings) {
+    if (finding.intentId && state.intents?.[finding.intentId]) linkParent(finding.intentId, finding.id)
+    for (const fid of finding.factIds ?? []) {
+      if (state.facts?.[fid]) linkParent(fid, finding.id)
+    }
+  }
+
+  const hotNodes = new Set()
+  const stack = []
+  for (const intent of intents) {
+    if (intent.status === 'pending' || intent.status === 'running') stack.push(intent.id)
+  }
+  for (const finding of findings) {
+    if (finding.status !== 'rejected' && finding.verification?.status !== 'rejected') {
+      stack.push(finding.id)
+    }
+  }
+  while (stack.length > 0) {
+    const id = stack.pop()
+    if (!id || hotNodes.has(id)) continue
+    hotNodes.add(id)
+    const parents = upstream.get(id)
+    if (parents) {
+      for (const pid of parents) {
+        if (!hotNodes.has(pid)) stack.push(pid)
+      }
+    }
+  }
+  for (const fact of facts) {
+    const parentIntent = fact.intentId ? state.intents?.[fact.intentId] : null
+    if (parentIntent && (parentIntent.status === 'pending' || parentIntent.status === 'running')) {
+      hotNodes.add(fact.id)
+    }
+  }
+
+  const factsByIntent = new Map()
+  for (const fact of facts) {
+    if (!fact.intentId) continue
+    let list = factsByIntent.get(fact.intentId)
+    if (!list) {
+      list = []
+      factsByIntent.set(fact.intentId, list)
+    }
+    list.push(fact)
+  }
+
+  const coldIntentIds = new Set()
+  const foldedFactIds = new Set()
+  const coldBranches = []
+
+  if (!foldingDisabled) {
+    const settledCandidates = intents
+      .filter((intent) => ['done', 'failed'].includes(intent.status))
+      .sort((a, b) => (b.settledRound ?? 0) - (a.settledRound ?? 0) || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
+
+    for (const intent of settledCandidates) {
+      if (hotNodes.has(intent.id)) continue
+      if (typeof intent.settledRound !== 'number') continue
+      if (currentRound - intent.settledRound < debounce) continue
+      coldIntentIds.add(intent.id)
+      const yielded = factsByIntent.get(intent.id) ?? []
+      const folded = yielded.filter((f) => !anchorFactIds.has(f.id) && !referencedFacts.has(f.id) && !hotNodes.has(f.id))
+      for (const f of folded) foldedFactIds.add(f.id)
+      coldBranches.push({
+        intent_id: intent.id,
+        summary: intent.summary,
+        status: intent.status,
+        settled_round: intent.settledRound,
+        outcome: truncate(String(intent.result ?? ''), 200),
+        folded_fact_count: folded.length,
+        ...(folded.length ? { folded_fact_ids: folded.slice(0, 12).map((f) => f.id) } : {}),
+      })
+    }
+  }
+
+  return {
+    hotNodes,
+    anchorFacts,
+    anchorFactIds,
+    referencedFacts,
+    coldIntentIds,
+    foldedFactIds,
+    coldBranches,
+  }
+}
+
+export function graphOverview(state, options = {}) {
   const intents = Object.values(state.intents)
   const facts = Object.values(state.facts)
-  const referencedFacts = new Set(Object.values(state.findings).flatMap(f => f.factIds ?? []))
-  const recent = Object.values(state.intents)
-    .filter((intent) => ['done', 'failed'].includes(intent.status))
+  const {
+    anchorFacts,
+    anchorFactIds,
+    referencedFacts,
+    coldIntentIds,
+    foldedFactIds,
+    coldBranches,
+  } = computeColdGraph(state, options.coldDebounceRounds)
+
+  const recent = intents
+    .filter((intent) => ['done', 'failed'].includes(intent.status) && !coldIntentIds.has(intent.id))
     .sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? ''))
     .slice(0, 10)
-  const coverage = entrypointCoverage(state)
+  const hotFactPool = facts.filter((fact) => !foldedFactIds.has(fact.id) && !anchorFactIds.has(fact.id))
+  const COLD_BRANCHES_CAP = 20
+  const shownColdBranches = coldBranches.slice(0, COLD_BRANCHES_CAP)
+  const overflowColdIntentIds = coldBranches.slice(COLD_BRANCHES_CAP).map((b) => b.intent_id)
+
   return {
     task_id: state.taskId,
     goal: state.goal,
@@ -473,25 +515,20 @@ export function graphOverview(state) {
     open_intents: intents.filter((intent) => intent.status === 'pending').map(compactIntent),
     running_intents: intents.filter((intent) => intent.status === 'running').map(compactIntent),
     recent_done: recent.map(compactIntent),
+    ...(shownColdBranches.length ? { cold_branches: shownColdBranches } : {}),
+    ...(overflowColdIntentIds.length ? { cold_branches_more_ids: overflowColdIntentIds } : {}),
     counts: {
       intents: intents.length,
       pending: intents.filter((intent) => intent.status === 'pending').length,
       running: intents.filter((intent) => intent.status === 'running').length,
       done: intents.filter((intent) => intent.status === 'done').length,
       failed: intents.filter((intent) => intent.status === 'failed').length,
-      facts: Object.keys(state.facts).length,
+      facts: facts.length,
+      anchor_facts: anchorFacts.length,
+      folded_facts: foldedFactIds.size,
+      cold_branches: coldBranches.length,
       findings: Object.keys(state.findings).length,
-      assets: Object.keys(state.assets).length,
       evidence: Object.keys(state.evidence).length,
-      tracked_entrypoints: coverage.tracked_total,
-      untested_entrypoints: coverage.untested_count,
-    },
-    entrypoint_coverage: {
-      tracked_total: coverage.tracked_total,
-      audited: coverage.audited,
-      in_progress: coverage.in_progress,
-      untested_count: coverage.untested_count,
-      untested: coverage.untested.slice(0, 20),
     },
     findings: Object.values(state.findings).map((finding) => ({
       id: finding.id,
@@ -506,7 +543,10 @@ export function graphOverview(state) {
       intent_id: finding.intentId,
       report: reportDescriptor(finding),
     })),
-    facts: facts.filter((fact, index) => index >= facts.length - 30 || referencedFacts.has(fact.id)).map((fact) => compactFactForPlanner(fact)),
+    ...(anchorFacts.length ? { anchor_facts: anchorFacts.map((fact) => compactFactForPlanner(fact)) } : {}),
+    facts: hotFactPool
+      .filter((fact, index) => index >= hotFactPool.length - 30 || referencedFacts.has(fact.id))
+      .map((fact) => compactFactForPlanner(fact)),
     evidence: Object.values(state.evidence).slice(-30).map((item) => ({
       id: item.id,
       summary: item.summary,
@@ -529,7 +569,6 @@ function compactIntent(intent) {
     summary: intent.summary,
     status: intent.status,
     priority: intent.priority,
-    ...(intent.assetIds?.length ? { asset_ids: intent.assetIds } : {}),
     attempts: intent.attempts ?? 0,
     ...(filesRead.length ? { files_read_count: intent.filesReadCount ?? filesRead.length, files_read: filesRead.slice(0, 12) } : {}),
     result: intent.result ?? null,

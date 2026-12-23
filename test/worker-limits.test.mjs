@@ -163,3 +163,56 @@ test('standalone model loop honors unlimited instead of silently limiting a batc
   gates.forEach(resolve => resolve({ toolCalls: [toolCall('finish', { status: 'done', summary: 'done' })] }))
   await store.waitFor(state => state.status === 'done', { timeoutMs: 3000 })
 })
+
+test('worker queue dispatches higher-priority intents first while preserving FIFO on equal priority', async (t) => {
+  const root = await rootFor(t)
+  const store = await TaskStore.create(root, { taskId: 'task-prio-queue', goal: 'priority queue', workerLimit: 1 })
+  const startedOrder = []
+  const gates = []
+  const subagents = {
+    startActivation(request) {
+      const prompt = request.prompt?.[0]?.text ?? ''
+      const intentId = /INTENT_ID: (\S+)/.exec(prompt)?.[1] ?? null
+      startedOrder.push(intentId)
+      const gate = { intentId, resolve: null }
+      const result = new Promise((resolve) => { gate.resolve = resolve })
+      gates.push(gate)
+      return { childId: `child-${gates.length}`, result, dispose() { gate.resolve({ text: 'stopped' }) } }
+    },
+  }
+  const service = new VulfinderService({ store, runtime: { async run() {}, async disposeAll() {} }, config: { maxWorkers: 1 } })
+  t.after(async () => {
+    gates.forEach((gate) => gate.resolve({ text: 'done' }))
+    await service.close()
+    await store.close()
+  })
+
+  const first = (await addIntent(store, { summary: 'Occupies slot', priority: 5 })).intent
+  const lowA = (await addIntent(store, { summary: 'Low A', priority: 3 })).intent
+  const medA = (await addIntent(store, { summary: 'Med A', priority: 6 })).intent
+  const medB = (await addIntent(store, { summary: 'Med B', priority: 6 })).intent
+  const urgent = (await addIntent(store, { summary: 'Urgent pre-auth RCE lead', priority: 10 })).intent
+
+  await service.enqueueWorker({ intentId: first.id, parent: {}, subagents })
+  await until(() => gates.length === 1)
+
+  const qLow = await service.enqueueWorker({ intentId: lowA.id, parent: {}, subagents })
+  assert.equal(qLow.queued, true)
+  assert.equal(qLow.position, 1)
+
+  const qMedA = await service.enqueueWorker({ intentId: medA.id, parent: {}, subagents })
+  assert.equal(qMedA.position, 1)
+
+  const qMedB = await service.enqueueWorker({ intentId: medB.id, parent: {}, subagents })
+  assert.equal(qMedB.position, 2)
+
+  const qUrgent = await service.enqueueWorker({ intentId: urgent.id, parent: {}, subagents })
+  assert.equal(qUrgent.position, 1, 'urgent priority=10 intent must jump to front of queue')
+
+  for (let i = 0; i < 5; i += 1) {
+    await until(() => gates.length > i)
+    gates[i].resolve({ text: 'done' })
+  }
+  await service.waitForWorkerDrain()
+  assert.deepEqual(startedOrder, [first.id, urgent.id, medA.id, medB.id, lowA.id])
+})

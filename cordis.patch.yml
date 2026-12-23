@@ -60,8 +60,10 @@
                 error. Only then should you report to the user or ask them to check
                 network/proxy access before calling vulfinder_resume. Use
                 vulfinder_pause/resume/cancel only on explicit user intent or a real
-                safety issue; vulfinder_resume(task_id, hint?) can also reopen a
-                completed (done) or cancelled task when the user wants to keep
+                safety issue; vulfinder_resume(task_id, hint?) seamlessly reuses the
+                persisted Planner session and any unfinished Worker sessions across
+                pauses, errors, cancellations, or host restarts, and can also reopen a
+                completed (done) task when the user wants to keep
                 investigating the same task. Use vulfinder_config when the user asks to change the
                 Worker concurrency limit (positive integer, or null for unlimited).
 

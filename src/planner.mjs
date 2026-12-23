@@ -1,4 +1,4 @@
-import { compactFactForPlanner, entrypointCoverage, graphOverview, frontier } from './graph.mjs'
+import { compactFactForPlanner, graphOverview, frontier } from './graph.mjs'
 import { loadPrompt } from './prompts.mjs'
 import { isAbortError, throwIfAborted, truncate } from './util.mjs'
 import { ToolRuntime } from './tools/runtime.mjs'
@@ -18,7 +18,10 @@ export async function runPlannerAgent({ service, signal }) {
     ? await service.runPlannerSessionRound({
         buildInitialPrompt: () => plannerAgentPrompt(store.state),
         buildDeltaPrompt: (watermark, meta) => plannerDeltaPrompt(store.state, watermark, meta),
+        buildResumePrompt: (persistedMeta, meta) => plannerResumePrompt(store.state, persistedMeta, meta),
         captureWatermark: () => capturePlannerWatermark(store.state),
+        serializeWatermark: (watermark) => serializePlannerWatermark(watermark),
+        deserializeWatermark: (raw) => deserializePlannerWatermark(raw),
         mergeOwnDispatches: (watermark) => mergePlannerOwnDispatches(watermark, store.state),
         signal,
       })
@@ -140,6 +143,30 @@ export function capturePlannerWatermark(state) {
   }
 }
 
+export function serializePlannerWatermark(watermark) {
+  if (!watermark || typeof watermark !== 'object') return null
+  return {
+    intents: watermark.intentSnapshots instanceof Map ? [...watermark.intentSnapshots.entries()] : [],
+    factIds: watermark.factIds instanceof Set ? [...watermark.factIds] : [],
+    findings: watermark.findingSnapshots instanceof Map ? [...watermark.findingSnapshots.entries()] : [],
+    goals: watermark.goalSnapshots instanceof Map ? [...watermark.goalSnapshots.entries()] : [],
+    envSnapshot: watermark.envSnapshot ? { ...watermark.envSnapshot } : null,
+    hintCount: Number(watermark.hintCount ?? 0) || 0,
+  }
+}
+
+export function deserializePlannerWatermark(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  return {
+    intentSnapshots: new Map(Array.isArray(raw.intents) ? raw.intents : []),
+    factIds: new Set(Array.isArray(raw.factIds) ? raw.factIds : []),
+    findingSnapshots: new Map(Array.isArray(raw.findings) ? raw.findings : []),
+    goalSnapshots: new Map(Array.isArray(raw.goals) ? raw.goals : []),
+    envSnapshot: raw.envSnapshot && typeof raw.envSnapshot === 'object' ? { ...raw.envSnapshot } : null,
+    hintCount: Number(raw.hintCount ?? 0) || 0,
+  }
+}
+
 /**
  * Absorb Planner's own non-terminal dispatches (newly added pending/running
  * intents and newly started finding verifications) into the delivery watermark
@@ -187,7 +214,6 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
         id: intent.id,
         summary: intent.summary,
         status: intent.status,
-        ...(intent.assetIds?.length ? { asset_ids: intent.assetIds } : {}),
         attempts: intent.attempts ?? 0,
         ...(filesRead.length ? { files_read_count: intent.filesReadCount ?? filesRead.length, files_read: filesRead.slice(0, 10) } : {}),
         result: intent.result ?? null,
@@ -234,7 +260,7 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       || prevEnv.blocker !== (env.blocker ?? null)
     ),
   )
-  if (!intentUpdates.length && !newFacts.length && !findingUpdates.length && !newHints.length && !goalUpdates.length && !environmentChanged) return null
+  if (!meta.forceNonEmpty && !intentUpdates.length && !newFacts.length && !findingUpdates.length && !newHints.length && !goalUpdates.length && !environmentChanged) return null
   const workerLimit = meta.workerLimit !== undefined ? meta.workerLimit : state.workerLimit !== undefined ? state.workerLimit : 3
   const activeWorkers = meta.activeWorkers ?? intents.filter((i) => i.status === 'running').length
   const queuedWorkers = meta.queuedWorkers ?? 0
@@ -251,7 +277,6 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
     && verifyingFindings === 0
     && envStatus !== 'building'
     && hasOpenGoal
-  const coverage = entrypointCoverage(state)
   const delta = {
     live_status: {
       active_workers: activeWorkers,
@@ -265,9 +290,6 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       verifying_findings: verifyingFindings,
       total_facts: Object.keys(state.facts ?? {}).length,
       total_findings: Object.keys(state.findings ?? {}).length,
-      total_assets: Object.keys(state.assets ?? {}).length,
-      tracked_entrypoints: coverage.tracked_total,
-      untested_entrypoints: coverage.untested_count,
       environment_status: envStatus,
     },
     ...(intentUpdates.length ? { intent_updates: intentUpdates } : {}),
@@ -287,22 +309,81 @@ export function plannerDeltaPrompt(state, watermark, meta = {}) {
       '',
       '## Synthesis checkpoint (all current intents settled)',
       'Do not default to `prove_goal` merely because the current wave of intents finished.',
-      'Before deciding whether to finish, synthesize clues across completed intents, facts, assets, and findings (call `graph_overview` if needed and update `update_notes`):',
+      'Before deciding whether to finish, synthesize clues across completed intents, facts, and findings (call `graph_overview`, `list_facts`, or `node_detail` if needed and update `update_notes`):',
       '1. Can facts or partial leads from different branches (including rejected/skipped items) be chained via `parent_ids` into higher-impact attack paths?',
       '2. Are there newly ready live Docker endpoints or static-only hypotheses that should now be tested dynamically?',
-      '3. Are there unexplored modules, routes, parsers, or roles in scope worth a follow-up wave?',
+      '3. Are there unexplored external/unauthenticated entrypoints, routes, parsers, or roles in your `update_notes` checklist worth a follow-up wave?',
       'If promising hypotheses or unexplored high-value surfaces remain, dispatch concrete follow-up intents via `add_intent`. Call `prove_goal` only if the goal\'s specific narrow target is satisfied or high-value avenues are genuinely exhausted.',
-      ...(coverage.untested_count > 0
-        ? [
-            '',
-            `Untested registered external/unauthenticated entrypoints (${coverage.untested_count} remaining — bind their ids in \`asset_ids\` when dispatching follow-up intents, or inspect via \`list_untested_assets\` / \`node_detail\`):`,
-            JSON.stringify(coverage.untested.slice(0, 15), null, 2),
-          ]
-        : []),
     )
   }
   sections.push('', `TASK_ID: ${state.taskId}`)
   return sections.join('\n')
+}
+
+export function plannerResumePrompt(state, persistedMeta = null, meta = {}) {
+  const watermark = deserializePlannerWatermark(persistedMeta?.watermark)
+  const resumedWorkers = Object.values(state.intents ?? {})
+    .filter((intent) => ['pending', 'running'].includes(intent.status))
+    .map((intent) => ({
+      id: intent.id,
+      summary: intent.summary,
+      status: intent.status,
+      priority: intent.priority ?? 5,
+      reusing_worker_session: Boolean(intent.workerSessionId),
+    }))
+  const reopenedGoal = (state.goals ?? []).some((goal) => goal.status === 'open' && goal.reopenedAt)
+  const interruptedMidTurn = persistedMeta ? persistedMeta.parked === false : true
+
+  const headerLines = [
+    `## Task resumed (reusing Planner session, round ${meta.sessionRound ?? ((persistedMeta?.rounds ?? 1) + 1)})`,
+    'This task was interrupted and has now been resumed in your existing Planner conversation session.',
+  ]
+  if (interruptedMidTurn) {
+    headerLines.push('Your previous planning turn was interrupted before settling. Review the current status below (call `graph_overview`, `list_facts`, or `node_detail` only if you need details not already in your context) and complete your planning action.')
+  }
+  if (reopenedGoal) {
+    headerLines.push('Reopened task: the user reopened this task after a previous completion to continue investigating. Follow the latest user hints (if any) or explore deeper/unexplored surfaces instead of immediately re-proving the goal solely with prior evidence.')
+  }
+  if (resumedWorkers.length > 0) {
+    headerLines.push(
+      'Unfinished intents already resumed or queued automatically (do NOT create duplicate intents for these):',
+      JSON.stringify(resumedWorkers, null, 2),
+    )
+  }
+
+  if (watermark) {
+    const deltaText = plannerDeltaPrompt(state, watermark, { ...meta, forceNonEmpty: true })
+    return [...headerLines, '', deltaText].join('\n')
+  }
+
+  const recentSettled = Object.values(state.intents ?? {})
+    .filter((intent) => intent.status === 'done' || intent.status === 'failed')
+    .slice(-10)
+    .map((intent) => ({
+      id: intent.id,
+      summary: intent.summary,
+      status: intent.status,
+      result: intent.result ?? null,
+    }))
+  const latestHints = (state.hints ?? []).slice(-5)
+  const fallbackPayload = {
+    counts: graphOverview(state).counts,
+    environment: {
+      status: state.environment?.status ?? 'idle',
+      endpoints: state.environment?.endpoints ?? [],
+      ...(state.environment?.notes ? { notes: state.environment.notes } : {}),
+    },
+    ...(recentSettled.length ? { recent_settled_intents: recentSettled } : {}),
+    ...(latestHints.length ? { recent_hints: latestHints } : {}),
+  }
+  return [
+    ...headerLines,
+    '',
+    '## Current checkpoint summary',
+    JSON.stringify(fallbackPayload, null, 2),
+    '',
+    `TASK_ID: ${state.taskId}`,
+  ].join('\n')
 }
 
 export async function plannerAgentPrompt(state) {

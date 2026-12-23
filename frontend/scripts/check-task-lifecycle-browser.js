@@ -19,7 +19,7 @@ async (page) => {
   await page.getByRole('status').filter({ hasText: '任务及关联的所有 Agent 会话已终止' }).waitFor();
   check(await stop.isDisabled(), 'only successful cleanup disables Stop');
   await trigger.click();
-  await page.getByRole('button', { name: '删除任务：mailcow 漏洞挖掘', exact: true }).click();
+  await page.getByRole('button', { name: '移入回收站 mailcow 漏洞挖掘', exact: true }).click();
   const dialog = page.getByRole('alertdialog');
   await dialog.waitFor();
   check(await dialog.getByRole('button', { name: '取消', exact: true }).evaluate(el => el === document.activeElement), 'safe initial dialog focus');
@@ -28,17 +28,17 @@ async (page) => {
   let stats = await page.evaluate(async () => (await fetch('/__fixture_status')).json());
   check(stats.deleteRequests === 0, 'cancel confirmation never sends deletion');
   await trigger.click();
-  await page.getByRole('button', { name: '删除任务：mailcow 漏洞挖掘', exact: true }).click();
+  await page.getByRole('button', { name: '移入回收站 mailcow 漏洞挖掘', exact: true }).click();
   await page.screenshot({ path: 'output/playwright/delete-task-confirm-360.png' });
   let failDelete = true;
   await page.route('**/vulfinder/api/delete', route => failDelete
     ? route.fulfill({ status: 500, json: { error: 'fixture delete failed' } }) : route.continue());
-  await dialog.getByRole('button', { name: '删除任务', exact: true }).click();
+  await dialog.getByRole('button', { name: '移入回收站', exact: true }).click();
   await dialog.getByRole('alert').filter({ hasText: 'fixture delete failed' }).waitFor();
   check(await trigger.innerText().then(text => text.includes('mailcow')), 'failed deletion keeps current task');
   failDelete = false;
-  await dialog.getByRole('button', { name: '重试删除', exact: true }).click();
-  await dialog.getByRole('button', { name: '正在终止并删除…', exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '重试移入', exact: true }).click();
+  await dialog.getByRole('button', { name: '正在移入…', exact: true }).waitFor();
   check(await dialog.getByRole('button', { name: '取消', exact: true }).isDisabled(), 'cannot duplicate or dismiss active deletion');
   await page.locator('.vf-task-trigger .s-done').waitFor();
   await page.unroute('**/vulfinder/api/delete');
@@ -52,9 +52,11 @@ async (page) => {
   check(stats.deleteRequests === 1 && stats.trash.length === 1, 'one deletion moves artifacts once');
   check(stats.mainCancelled >= 2 && stats.childCancelled >= 2, 'Main and child interruptions completed');
   await trigger.click();
-  await page.getByRole('button', { name: '删除任务：已完成的历史任务', exact: true }).click();
-  await dialog.getByRole('button', { name: '删除任务', exact: true }).click();
+  await page.getByRole('button', { name: '移入回收站 已完成的历史任务', exact: true }).click();
+  await dialog.getByRole('button', { name: '移入回收站', exact: true }).click();
   await page.getByText('探索从一个目标开始', { exact: true }).waitFor();
+  await page.getByText('已移入回收站，文件仍保留在磁盘上。', {exact:true}).waitFor();
+  await page.getByText('已连接', {exact:true}).waitFor();
   check(await trigger.isDisabled() && await stop.isDisabled(), 'last task deletion leaves a safe empty state');
   check(await page.evaluate(() => document.body.scrollWidth === innerWidth), 'no 360px horizontal overflow');
   await page.screenshot({ path: 'output/playwright/tasks-deleted-empty-360.png' });

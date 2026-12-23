@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { REQUIRED_REPORT_SECTIONS, reportPath } from '../src/finding-reports.mjs'
-import { addAsset, addFact, addFinding, addGoal, addIntent, patchIntent, updatePlannerNotes } from '../src/graph.mjs'
+import { addFact, addFinding, addGoal, addIntent, patchIntent, updatePlannerNotes } from '../src/graph.mjs'
 import { capturePlannerWatermark, plannerContext, plannerDeltaPrompt } from '../src/planner.mjs'
 import { loadPrompt } from '../src/prompts.mjs'
 import { TaskStore } from '../src/store.mjs'
@@ -56,12 +57,9 @@ test('Worker context preserves older parentIds facts, strips reportMarkdown from
     report: { component: 'POST /webhook', cwe: 'CWE-918' },
     report_markdown: heavyReport,
   }, 'seed')
-  const asset = await addAsset(store, { type: 'url', value: 'http://127.0.0.1:8080/api' })
-
   const { intent } = await addIntent(store, {
     summary: 'Chain auth prerequisite into admin endpoint',
     parent_ids: [rootFact.id],
-    asset_ids: [asset.id],
   }, 'planner')
 
   const ctxNoCheckpoint = workerContext(store.state, store.state.intents[intent.id])
@@ -79,15 +77,14 @@ test('Worker context preserves older parentIds facts, strips reportMarkdown from
   const fullPrompt = await workerAgentPrompt(store.state, store.state.intents[intent.id])
   assert.equal(fullPrompt.includes('LEGACY_CP_MARKER'), false, 'dead checkpoint field should not bloat Worker prompt')
 
-  // get_intent returns referenced assets and parents without reportMarkdown
+  // get_intent returns parents without reportMarkdown
   const { intent: childOfFinding } = await addIntent(store, {
     summary: 'Follow up on SSRF',
     parent_ids: [existingFinding.id],
-    asset_ids: [asset.id],
   }, 'planner')
   const childRuntime = new ToolRuntime({ store, service: { config: {}, assertBudget() {} }, role: 'worker', intentId: childOfFinding.id })
   const fetched = await childRuntime.execute('get_intent', {})
-  assert.equal(fetched.assets.length, 1)
+  assert.equal(fetched.assets, undefined)
   assert.equal(fetched.parents.length, 1)
   assert.equal(fetched.parents[0].id, existingFinding.id)
   assert.equal(fetched.parents[0].reportMarkdown, undefined)
@@ -311,8 +308,8 @@ test('Planner context deduplicates notes/summary and role prompts omit redundant
   assert.match(verifierPrompt, /assessment/)
 })
 
-test('Planner detail tools (node_detail, list_facts, list_untested_assets), Worker files_read tracking, and prove_goal external entrypoint guard', async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-entrypoint-coverage-'))
+test('Planner detail tools (node_detail, list_facts), Worker files_read tracking, and complete removal of Asset layer', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-detail-tools-'))
   const repoDir = path.join(dir, 'repo')
   await mkdir(path.join(repoDir, 'app', 'routers'), { recursive: true })
   await mkdir(path.join(repoDir, 'app', 'utils'), { recursive: true })
@@ -336,18 +333,27 @@ test('Planner detail tools (node_detail, list_facts, list_untested_assets), Work
   const service = { config: {}, assertBudget() {} }
   const planner = new ToolRuntime({ store, service, role: 'planner' })
 
+  // Asset tools are completely removed from Planner and Worker tool surfaces
+  const plannerToolNames = planner.definitions().map((d) => d.name)
+  assert.equal(plannerToolNames.includes('list_untested_assets'), false)
+  assert.equal(plannerToolNames.includes('node_detail'), true)
+  assert.equal(plannerToolNames.includes('list_facts'), true)
+  const addIntentProps = planner.definitions().find((d) => d.name === 'add_intent').parameters.properties.intents.items.properties
+  assert.equal(addIntentProps.asset_ids, undefined)
+
   // 1. Planner can perform opening read-only architecture reconnaissance on task_dir
   const rootListing = await planner.execute('list_task_dir', { path: 'app' })
   assert.ok(rootListing.entries.some((e) => e.name === 'main.py'))
   const mainRead = await planner.execute('read_task_file', { path: 'app/main.py' })
   assert.match(mainRead.content, /public_upload/)
 
-  // 2. Recon Worker maps entrypoints, reads files, records long fact detail & registers external vs admin assets
+  // 2. Recon Worker maps entrypoints, reads files, records long fact detail
   const { intent: reconIntent } = await addIntent(store, { summary: 'Map public & webhook entrypoints' }, 'planner')
   await patchIntent(store, reconIntent.id, { status: 'running' })
   const watermark = capturePlannerWatermark(store.state)
 
   const reconWorker = new ToolRuntime({ store, service, role: 'worker', intentId: reconIntent.id })
+  assert.equal(reconWorker.definitions().some((d) => d.name === 'add_asset'), false)
   await reconWorker.execute('read_task_file', { path: 'app/main.py' })
   await reconWorker.execute('read_task_file', { path: 'app/routers/public_upload.py' })
   const ev = await reconWorker.execute('record_evidence', {
@@ -361,38 +367,15 @@ test('Planner detail tools (node_detail, list_facts, list_untested_assets), Work
     confidence: 'observed',
     evidence_ids: [ev.id],
   })
-
-  const uploadAsset = await reconWorker.execute('add_asset', {
-    type: 'entrypoint',
-    value: 'POST /api/public/upload',
-    auth: 'unauth',
-    source_file: 'app/routers/public_upload.py',
-    note: 'Multipart upload without session middleware',
-  })
-  const webhookAsset = await reconWorker.execute('add_asset', {
-    type: 'entrypoint',
-    value: 'POST /api/webhook/github',
-    auth: 'partial',
-    source_file: 'app/routers/webhook.py',
-    note: 'Optional HMAC signature header',
-  })
-  // Admin-only endpoint and Builder target service must NOT block prove_goal
-  await reconWorker.execute('add_asset', {
-    type: 'entrypoint',
-    value: 'POST /api/admin/reindex',
-    auth: 'admin',
-    source_file: 'app/routers/admin.py',
-  })
-  await addAsset(store, { type: 'service', value: 'http://127.0.0.1:18080', note: 'Docker target environment' })
   await reconWorker.execute('finish', { status: 'done', summary: 'Mapped external entrypoints' })
 
-  // 3. Delta prompt surfaces truncated fact detail preview, Worker files_read, and untested entrypoint alert
+  // 3. Delta prompt surfaces truncated fact detail preview and Worker files_read without Asset noise
   const delta = plannerDeltaPrompt(store.state, watermark, { activeWorkers: 0, queuedWorkers: 0, verifyingCount: 0 })
   assert.match(delta, /FULL_ROUTE_TABLE_HEADER/, 'Planner delta must surface fact.detail preview')
   assert.match(delta, /"detail_truncated": true/)
   assert.match(delta, /app\/routers\/public_upload\.py/, 'Planner delta must surface Worker files_read')
-  assert.match(delta, /"untested_entrypoints": 2/)
-  assert.match(delta, /Untested registered external\/unauthenticated entrypoints \(2 remaining/)
+  assert.equal(delta.includes('total_assets'), false)
+  assert.equal(delta.includes('untested_entrypoints'), false)
 
   // 4. Planner inspects full un-truncated fact detail, evidence payload, and Worker trace via node_detail & list_facts
   const factDetail = await planner.execute('node_detail', { id: routeFact.id })
@@ -412,57 +395,177 @@ test('Planner detail tools (node_detail, list_facts, list_untested_assets), Work
   assert.equal(searchedFacts.total, 1)
   assert.equal(searchedFacts.facts[0].id, routeFact.id)
 
-  const untestedBefore = await planner.execute('list_untested_assets', {})
-  assert.equal(untestedBefore.tracked_total, 2, 'only external/unauth/partial entrypoints count toward default denominator')
-  assert.equal(untestedBefore.untested_count, 2)
-  assert.equal(untestedBefore.authenticated_deprioritized, 1)
-
-  // 5. Premature prove_goal is blocked while external/unauthenticated entrypoints remain untested
-  const blockedProve = await planner.execute('prove_goal', {
-    goal_id: goal.id,
-    evidence_id: ev.id,
-    reason: 'Try finishing early before auditing registered public/webhook entrypoints',
-  })
-  assert.match(blockedProve.error ?? '', /2 registered external\/unauthenticated entrypoint\(s\) have not been covered/)
-  assert.equal(store.state.goalMet, false)
-
-  // 6. Audit uploadAsset via asset_ids -> 1 untested remains; confirm_untested=true or auditing webhookAsset allows completion
-  const { intent: auditUpload } = await addIntent(store, {
-    summary: 'Deep-audit POST /api/public/upload for arbitrary file write -> RCE',
-    asset_ids: [uploadAsset.id],
-    parent_ids: [routeFact.id],
-    priority: 10,
-  }, 'planner')
-  await patchIntent(store, auditUpload.id, { status: 'done', result: 'Audited public_upload.py thoroughly' })
-
-  const untestedMid = await planner.execute('list_untested_assets', {})
-  assert.equal(untestedMid.audited, 1)
-  assert.equal(untestedMid.untested_count, 1)
-  assert.equal(untestedMid.untested[0].id, webhookAsset.id)
-
-  const { intent: auditWebhook } = await addIntent(store, {
-    summary: 'Deep-audit POST /api/webhook/github signature check & payload deserialization',
-    asset_ids: [webhookAsset.id],
-    parent_ids: [routeFact.id],
-    priority: 9,
-  }, 'planner')
-  await patchIntent(store, auditWebhook.id, { status: 'done', result: 'Audited webhook.py thoroughly' })
-
-  // Verify event replay preserves filesRead and asset metadata without touching internal utils/strings.py
+  // 5. Legacy asset_added events in historical event logs replay safely without crashing
+  await store.append({ type: 'asset_added', payload: { asset: { id: 'asset-legacy', value: 'http://127.0.0.1/old' } } })
   await store.close()
   const reopened = await new TaskStore(path.join(dir, 'store'), store.taskId).open()
   t.after(async () => { await reopened.close() })
   assert.deepEqual(reopened.state.intents[reconIntent.id].filesRead, ['app/main.py', 'app/routers/public_upload.py'])
-  assert.equal(reopened.state.assets[uploadAsset.id].auth, 'unauth')
-  assert.equal(reopened.state.assets[uploadAsset.id].sourceFile, 'app/routers/public_upload.py')
+  assert.equal(reopened.state.assets, undefined)
 
   const plannerReopened = new ToolRuntime({ store: reopened, service, role: 'planner' })
   const proven = await plannerReopened.execute('prove_goal', {
     goal_id: goal.id,
     evidence_id: ev.id,
-    reason: 'All external/unauthenticated entrypoints traced end-to-end; internal utils not required.',
+    reason: 'All external/unauthenticated entrypoints traced end-to-end.',
   })
   assert.equal(proven.error, undefined)
   assert.equal(proven.status, 'met')
   assert.equal(reopened.state.goalMet, true)
+})
+
+test('Worker exposes docker_logs (redacted, read-only), known_false_positives, and enhanced http_request', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-worker-enhancements-'))
+  const store = await TaskStore.create(dir, {
+    taskId: newId('task'),
+    goal: 'Test Worker logs, HTTP enhancements, and FP memory',
+    scope: ['127.0.0.1'],
+  })
+  t.after(async () => {
+    await store.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  })
+
+  // Mock HTTP server testing redirects, multiple Set-Cookie headers, and binary body_base64
+  const receivedBodies = []
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const rawBody = Buffer.concat(chunks)
+    if (req.url === '/login') {
+      res.statusCode = 302
+      res.setHeader('Location', '/dashboard')
+      res.setHeader('Set-Cookie', ['sid=abc123; HttpOnly', 'csrf=xyz789; Path=/'])
+      res.end('redirecting')
+      return
+    }
+    if (req.url === '/dashboard') {
+      res.statusCode = 200
+      res.setHeader('Set-Cookie', ['visited=1; Path=/'])
+      res.end('welcome dashboard')
+      return
+    }
+    if (req.url === '/binary') {
+      receivedBodies.push(rawBody)
+      res.statusCode = 200
+      res.end(`hex:${rawBody.toString('hex')}`)
+      return
+    }
+    res.statusCode = 404
+    res.end('not found')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+  const fakeService = {
+    config: { httpTimeoutMs: 5000 },
+    assertBudget() {},
+    async dockerRunner({ argv }) {
+      if (argv[1] === 'ps') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ID: 'abcdef123456',
+            Names: 'app-web-1',
+            Image: 'app:1.0',
+            Status: 'Up 1m',
+            Ports: '127.0.0.1:8080->8080/tcp',
+            Labels: `com.docker.compose.service=web,vulfinder.task=${store.state.taskId}`,
+          }) + '\n',
+          stderr: '',
+        }
+      }
+      if (argv[1] === 'logs') {
+        return {
+          code: 0,
+          stdout: 'Traceback: ValueError on /api/eval\n',
+          stderr: 'OPENAI_API_KEY=sk-secretvalue1234567890\n',
+        }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  }
+
+  const worker = new ToolRuntime({ store, service: fakeService, role: 'worker', intentId: 'intent-1' })
+  const workerToolNames = worker.definitions().map((d) => d.name)
+  assert.equal(workerToolNames.includes('docker_logs'), true, 'Worker must have read-only docker_logs')
+  assert.equal(workerToolNames.includes('docker_exec_inspect'), false, 'Worker must NOT have docker_exec_inspect')
+
+  // 1. Worker reads redacted docker_logs
+  const logs = await worker.execute('docker_logs', { container: 'web', tail: 50 })
+  assert.equal(logs.error, undefined)
+  assert.equal(logs.container, 'app-web-1')
+  assert.match(logs.stdout, /ValueError/)
+  assert.equal(logs.stderr.includes('sk-secretvalue1234567890'), false, 'docker_logs must redact secrets')
+  assert.match(logs.stderr, /<redacted>/)
+
+  // 2. http_request with follow_redirects=false preserves 302 Location and all Set-Cookie headers
+  const noRedirect = await worker.execute('http_request', {
+    url: `${baseUrl}/login`,
+    follow_redirects: false,
+  })
+  assert.equal(noRedirect.status, 302)
+  assert.equal(noRedirect.headers.location, '/dashboard')
+  assert.deepEqual(noRedirect.set_cookie, ['sid=abc123; HttpOnly', 'csrf=xyz789; Path=/'])
+  assert.equal(noRedirect.redirects, undefined)
+
+  // 3. http_request default follow_redirects=true returns full redirect chain with intermediate Set-Cookie
+  const followed = await worker.execute('http_request', { url: `${baseUrl}/login` })
+  assert.equal(followed.status, 200)
+  assert.equal(followed.body, 'welcome dashboard')
+  assert.equal(followed.redirects.length, 1)
+  assert.equal(followed.redirects[0].status, 302)
+  assert.equal(followed.redirects[0].location, '/dashboard')
+  assert.deepEqual(followed.redirects[0].set_cookie, ['sid=abc123; HttpOnly', 'csrf=xyz789; Path=/'])
+  assert.deepEqual(followed.set_cookie, ['visited=1; Path=/'])
+
+  // 4. http_request supports binary body_base64 and rejects mutually exclusive body + body_base64
+  const binaryBytes = Buffer.from([0xac, 0xed, 0x00, 0x05, 0x73, 0x72])
+  const binRes = await worker.execute('http_request', {
+    url: `${baseUrl}/binary`,
+    method: 'POST',
+    body_base64: binaryBytes.toString('base64'),
+  })
+  assert.equal(binRes.status, 200)
+  assert.equal(binRes.body, 'hex:aced00057372')
+  assert.deepEqual(receivedBodies[0], binaryBytes)
+
+  const bothErr = await worker.execute('http_request', {
+    url: `${baseUrl}/binary`,
+    method: 'POST',
+    body: 'abc',
+    body_base64: binaryBytes.toString('base64'),
+  })
+  assert.match(bothErr.error ?? '', /either body or body_base64/)
+
+  // 5. workerContext exposes rejected findings as known_false_positives and Target environment containers
+  await store.append({
+    type: 'environment_updated',
+    payload: {
+      patch: {
+        status: 'ready',
+        endpoints: [baseUrl],
+        containers: [{ id: 'abcdef123456', name: 'app-web-1', service: 'web', status: 'Up 1m' }],
+      },
+    },
+  })
+  const ev = await worker.execute('record_evidence', { summary: 'probe', content: { status: 200 } })
+  const fp = await worker.execute('report_finding', {
+    title: 'False positive template preview',
+    evidence_ids: [ev.id],
+    report: { component: 'POST /preview', cwe: 'CWE-1336' },
+  })
+  const verifier = new ToolRuntime({ store, service: fakeService, role: 'verifier', findingId: fp.id })
+  await verifier.execute('submit_verification', {
+    verdict: 'rejected',
+    exclusion_reason: 'not_exploitable',
+    notes: 'Sandbox strictly blocks builtins; confirmed not exploitable.',
+  })
+  const { intent } = await addIntent(store, { summary: 'Audit remaining public routes' }, 'planner')
+  const ctx = workerContext(store.state, store.state.intents[intent.id])
+  assert.match(ctx, /known_false_positives/)
+  assert.match(ctx, /False positive template preview/)
+  assert.match(ctx, /Sandbox strictly blocks builtins/)
+  assert.match(ctx, /"name": "app-web-1"/)
 })

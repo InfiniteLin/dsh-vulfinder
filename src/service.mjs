@@ -4,10 +4,10 @@ import { reportDescriptor } from './finding-reports.mjs'
 import { Orchestrator } from './orchestrator.mjs'
 import { graphOverview, addGoal, frontier, patchIntent, updateEnvironment, markFindingSkipped } from './graph.mjs'
 import { BridgeModelGateway, DshModelGateway, ModelError, callModel } from './model.mjs'
-import { PlannerProtocolError, runPlannerAgent, runPlannerTurn } from './planner.mjs'
+import { PlannerProtocolError, deserializePlannerWatermark, runPlannerAgent, runPlannerTurn } from './planner.mjs'
 import { TaskStore, listTaskIds } from './store.mjs'
 import { registerService, unregisterService, activeTaskIds } from './registry.mjs'
-import { runWorker, runWorkerAgent, workerAgentPrompt } from './worker.mjs'
+import { runWorker, runWorkerAgent, workerAgentPrompt, workerResumePrompt } from './worker.mjs'
 import { runVerifier, runVerifierAgent, verifierAgentPrompt } from './verifier.mjs'
 import { builderAgentPrompt, runBuilder, runBuilderAgent, TERMINAL_ENV_STATUSES } from './builder.mjs'
 import { captureDockerBaseline, cleanupOwnerContainers, composeProjectFor, teardownDockerEnvironment } from './env-docker.mjs'
@@ -16,6 +16,7 @@ import { BudgetError, runArgv } from './tools/runtime.mjs'
 import { DEFAULT_WORKER_LIMIT, normalizeWorkerLimit, workerCapacity } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
 import { DEFAULT_VERIFY_MIN_SCORE, normalizeVerifyMinScore, triageFinding } from './verify-threshold.mjs'
+import { normalizeRuntimePolicy } from './runtime-policy.mjs'
 import {
   abortError,
   atomicWriteJson,
@@ -33,6 +34,9 @@ export const DEFAULT_CONFIG = {
   maxWorkers: DEFAULT_WORKER_LIMIT,
   maxPlannerTurns: null,
   maxWorkerTurns: null,
+  maxWorkerExploreSteps: 200,
+  workerWrapupGraceMs: 120_000,
+  coldDebounceRounds: 3,
   maxPlannerRounds: null,
   maxPlannerRoundsPerSession: null,
   maxSeconds: null,
@@ -101,6 +105,10 @@ function ownerAlive(owner, taskId, selfInstanceId = null) {
   return pidAlive(owner.pid)
 }
 
+export function isTaskOwnerAlive(owner, taskId, selfInstanceId = null) {
+  return ownerAlive(owner, taskId, selfInstanceId)
+}
+
 export class VulfinderService {
   constructor({ store, gateway = null, runtime = null, mainAgent = null, config = {}, logger = null, controlOnly = false }) {
     if (!store) throw new Error('store is required')
@@ -115,6 +123,8 @@ export class VulfinderService {
     this.childRuntimes = new Set()
     this.sessionRuntimes = new Set(runtime ? [runtime] : [])
     this.termination = null
+    this.rawConfig = { ...config }
+    this.runtimePolicyUpdated = false
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.logger = logger
     this.abortController = null
@@ -126,6 +136,7 @@ export class VulfinderService {
     this.workerLimitChanges = Promise.resolve()
     this.workerQueue = []
     this.workerJobs = new Map()
+    this.workerRunStates = new Map()
     this.workerWaiters = []
     this.verifierQueue = []
     this.verifierJobs = new Map()
@@ -156,7 +167,7 @@ export class VulfinderService {
     this.activeAgents = new Map()
   }
 
-  static async start({ dir = process.cwd(), taskDir = null, title = null, goal, scope = [], constraints = [], model = null, roleModels = null, verifyMinScore = undefined, gateway = null, runtime = null, mainAgent = null, config = {}, logger = null }) {
+  static async start({ dir = process.cwd(), taskDir = null, title = null, goal, scope = [], constraints = [], model = null, roleModels = null, verifyMinScore = undefined, runtimePolicy = undefined, gateway = null, runtime = null, mainAgent = null, config = {}, logger = null }) {
     if (!String(goal ?? '').trim()) throw new Error('goal is required')
     if (!gateway?.complete && !runtime?.run) {
       throw new Error('a model gateway or a DSH subagent runtime is required')
@@ -182,8 +193,10 @@ export class VulfinderService {
       scopeInputs: normalized.targets,
       constraints: Array.isArray(constraints) ? constraints.map(String) : [],
       model,
+      mainSessionId: mainAgent?.id ?? null,
       roleModels: normalizeRoleModels(roleModels),
       verifyMinScore: normalizeVerifyMinScore(verifyMinScore),
+      runtimePolicy: normalizeRuntimePolicy(runtimePolicy),
       workerLimit: normalizeWorkerLimit(config.maxWorkers),
       createdAt: nowIso(),
     }
@@ -214,7 +227,8 @@ export class VulfinderService {
     // done under the same cross-process lock as resume. Otherwise two attaches
     // after a crash can append two recoveries and both hand out schedulers.
     const hasRunningIntent = Object.values(store.state.intents).some((intent) => intent.status === 'running')
-    const needsRecovery = store.state.status === 'running' || hasRunningIntent || Boolean(owner)
+    const hasVerifyingFinding = Object.values(store.state.findings ?? {}).some((finding) => finding?.verification?.status === 'verifying')
+    const needsRecovery = store.state.status === 'running' || hasRunningIntent || hasVerifyingFinding || Boolean(owner)
     if (!needsRecovery) {
       registerService(service)
       return service
@@ -408,6 +422,22 @@ export class VulfinderService {
       })
       recovered.push(intent.id)
     }
+    for (const finding of Object.values(this.store.state.findings ?? {})) {
+      if (finding?.verification?.status !== 'verifying') continue
+      await this.store.append({
+        type: 'finding_updated',
+        payload: {
+          id: finding.id,
+          patch: {
+            verification: {
+              ...(finding.verification ?? {}),
+              status: 'unverified',
+              interrupted: true,
+            },
+          },
+        },
+      })
+    }
     if (this.store.state.environment?.status === 'building') {
       await updateEnvironment(this.store, { status: 'idle', notes: 'reset stale building state after crash' })
     }
@@ -437,6 +467,9 @@ export class VulfinderService {
     if (this.store.state.status !== 'running') {
       await this.releaseOwnership()
       return this.status()
+    }
+    if (this.mainAgent?.id && this.store.state.mainSessionId !== this.mainAgent.id) {
+      await this.store.patchTask({ mainSessionId: this.mainAgent.id }).catch(() => {})
     }
     this.startedAt = Date.now()
     this.stopReason = null
@@ -508,14 +541,157 @@ export class VulfinderService {
 
   makeWorkerTurnStoppingGuard(intentId) {
     let nudges = 0
+    let wrapupNudges = 0
     return () => {
       const current = this.store.state.intents[intentId]
       if (!current || ['done', 'failed', 'cancelled'].includes(current.status)) return null
       if (this.budgetExhausted()) return null
+      if (this.isWorkerWrappingUp(intentId)) {
+        if (wrapupNudges >= 2) return null
+        wrapupNudges += 1
+        return this.workerWrapupNotice(intentId)
+      }
       if (nudges >= 2) return null
       nudges += 1
       return 'Protocol reminder: a plain-text reply cannot settle an intent. Call `finish(status, summary)` now with what you observed, or continue with tools.'
     }
+  }
+
+  workerWrapupNotice(intentId = null) {
+    const maxSteps = this.maxWorkerExploreSteps ?? 200
+    const graceMs = this.workerWrapupGraceMs ?? 120_000
+    const graceSec = Math.max(1, Math.round(graceMs / 1000))
+    const runState = intentId ? this.workerRunStates.get(intentId) : null
+    const remainingSec = runState?.wrapupStartedAt && Number.isFinite(graceMs)
+      ? Math.max(1, Math.ceil((graceMs - (Date.now() - runState.wrapupStartedAt)) / 1000))
+      : graceSec
+    return `单意图探索已满 ${maxSteps} 次工具调用，现已进入「禁探测、只写回」临终抢救阶段（剩余宽限约 ${remainingSec} 秒）。所有探测工具（list_task_dir / read_task_file / grep_task_dir / run_command / http_request / docker_logs）已禁用。请勿再尝试探测，立即：(1) 用 record_evidence / add_fact 将已确认的攻击面路由（category="attack_surface"）、未解锁高危 Sink（category="candidate_sink"）、已证伪死胡同（category="dead_end"）及尚未测完的待续派子方向写回图谱；(2) 若已实锤漏洞则调 report_finding；(3) 最后调用 finish(status="done", summary=...) 总结成果与剩余方向。`
+  }
+
+  beginWorkerRun(intentId, parentSignal = null, onGraceAbort = null, { initialSteps = 0 } = {}) {
+    this.endWorkerRun(intentId)
+    const controller = new AbortController()
+    const onParentAbort = () => controller.abort(parentSignal?.reason ?? abortError())
+    if (parentSignal) {
+      if (parentSignal.aborted) controller.abort(parentSignal.reason ?? abortError())
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const runState = {
+      intentId,
+      steps: Math.max(0, Number(initialSteps) || 0),
+      wrappingUp: false,
+      wrapupStartedAt: null,
+      graceTimedOut: false,
+      graceTimer: null,
+      controller,
+      signal: controller.signal,
+      onGraceAbort,
+      cleanupParentAbort: parentSignal ? () => parentSignal.removeEventListener('abort', onParentAbort) : null,
+    }
+    this.workerRunStates.set(intentId, runState)
+    return runState
+  }
+
+  endWorkerRun(intentId) {
+    const existing = this.workerRunStates.get(intentId)
+    if (!existing) return
+    if (existing.graceTimer) {
+      clearTimeout(existing.graceTimer)
+      existing.graceTimer = null
+    }
+    existing.cleanupParentAbort?.()
+    this.workerRunStates.delete(intentId)
+  }
+
+  clearAllWorkerRuns() {
+    for (const id of [...this.workerRunStates.keys()]) {
+      this.endWorkerRun(id)
+    }
+  }
+
+  isWorkerWrappingUp(intentId) {
+    return Boolean(this.workerRunStates.get(intentId)?.wrappingUp)
+  }
+
+  enterWorkerWrapup(intentId) {
+    let runState = this.workerRunStates.get(intentId)
+    if (!runState) {
+      runState = this.beginWorkerRun(intentId, null)
+    }
+    if (!runState.wrappingUp) {
+      runState.wrappingUp = true
+      runState.wrapupStartedAt = Date.now()
+      const graceMs = this.workerWrapupGraceMs
+      void this.store.append({
+        type: 'milestone',
+        payload: {
+          kind: 'worker_wrapup_started',
+          intentId,
+          steps: runState.steps,
+          graceMs: Number.isFinite(graceMs) ? graceMs : null,
+        },
+      }).catch(() => {})
+      if (typeof graceMs === 'number' && Number.isFinite(graceMs) && graceMs > 0) {
+        runState.graceTimer = setTimeout(() => {
+          const current = this.store.state.intents[intentId]
+          if (!current || ['done', 'failed', 'cancelled'].includes(current.status)) return
+          if (this.closed || this.store.state.status !== 'running' || this.stopReason) return
+          runState.graceTimedOut = true
+          runState.controller.abort(abortError('worker wrap-up grace period expired'))
+          void Promise.resolve(runState.onGraceAbort?.()).catch(() => {})
+        }, graceMs)
+        runState.graceTimer.unref?.()
+      }
+    }
+    return this.workerWrapupNotice(intentId)
+  }
+
+  recordWorkerToolStep(intentId, toolName) {
+    if (!intentId || toolName === 'finish') return null
+    const maxSteps = this.maxWorkerExploreSteps
+    if (typeof maxSteps !== 'number' || !Number.isFinite(maxSteps) || maxSteps <= 0) return null
+    let runState = this.workerRunStates.get(intentId)
+    if (!runState) {
+      runState = this.beginWorkerRun(intentId, null)
+    }
+    if (runState.wrappingUp) return null
+    runState.steps += 1
+    if (runState.steps < maxSteps) return null
+    const current = this.store.state.intents[intentId]
+    if (current && ['done', 'failed', 'cancelled'].includes(current.status)) return null
+    return this.enterWorkerWrapup(intentId)
+  }
+
+  async settleWorkerGraceTimeout(intentId) {
+    const current = this.store.state.intents[intentId]
+    if (!current || ['done', 'failed', 'cancelled'].includes(current.status)) return current
+    const runState = this.workerRunStates.get(intentId)
+    const salvagedFacts = Object.values(this.store.state.facts ?? {}).filter((f) => f.intentId === intentId).length
+    const salvagedFindings = Object.values(this.store.state.findings ?? {}).filter((f) => f.intentId === intentId).length
+    const salvaged = salvagedFacts > 0 || salvagedFindings > 0
+    const status = salvaged ? 'done' : 'failed'
+    const maxSteps = this.maxWorkerExploreSteps ?? 200
+    const graceSec = Math.max(1, Math.round((this.workerWrapupGraceMs ?? 120_000) / 1000))
+    const result = runState?.graceTimedOut
+      ? `Worker reached ${maxSteps}-step exploration budget and ${graceSec}s wrap-up grace timeout before calling finish (salvaged ${salvagedFacts} fact(s), ${salvagedFindings} finding(s)). Inspect yielded facts and dispatch focused follow-up intents for remaining avenues.`
+      : `Worker reached ${maxSteps}-step exploration budget and ended wrap-up without calling finish (salvaged ${salvagedFacts} fact(s), ${salvagedFindings} finding(s)).`
+    await patchIntent(this.store, intentId, {
+      status,
+      result,
+      settledBy: 'wrapup_timeout',
+    })
+    await this.store.append({
+      type: 'milestone',
+      payload: {
+        kind: 'intent_settled',
+        intentId,
+        status,
+        settledBy: 'wrapup_timeout',
+        salvagedFacts,
+        salvagedFindings,
+      },
+    })
+    return this.store.state.intents[intentId]
   }
 
   makeVerifierTurnStoppingGuard(findingId) {
@@ -540,6 +716,28 @@ export class VulfinderService {
       nudges += 1
       return 'Protocol reminder: call `submit_environment(status, ...)` (`ready`, `failed`, or `blocked`) to settle environment setup.'
     }
+  }
+
+  resolveDelegationParent(candidateParent = null, subagents = null) {
+    const activeSubagents = subagents ?? this.runtime?.subagents ?? null
+    const fallbackParent = this.runtime?.parent ?? this.mainAgent ?? null
+    if (!candidateParent) return fallbackParent
+    if (typeof activeSubagents?.rootOf === 'function') {
+      try {
+        activeSubagents.rootOf(candidateParent)
+        return candidateParent
+      } catch {
+        if (fallbackParent && fallbackParent !== candidateParent) {
+          try {
+            activeSubagents.rootOf(fallbackParent)
+            return fallbackParent
+          } catch {
+            // Fall through to candidateParent
+          }
+        }
+      }
+    }
+    return candidateParent
   }
 
   rememberPlannerContext({ parent = null, subagents = null, preset = undefined, verifierPreset = undefined, builderPreset = undefined } = {}) {
@@ -602,8 +800,41 @@ export class VulfinderService {
   /**
    * Queue a Worker for the Planner. This returns immediately and is idempotent
    * when an intent is already queued or running. At most `workerLimit` Workers
-   * run concurrently; the rest wait in FIFO order.
+   * run concurrently; queued intents are ordered by priority DESC (FIFO on ties).
    */
+  intentPriority(intentId) {
+    const raw = this.store.state.intents[intentId]?.priority
+    return Number.isFinite(raw) ? raw : 5
+  }
+
+  insertWorkerQueue(job, { front = false } = {}) {
+    const prio = this.intentPriority(job.intentId)
+    let index = this.workerQueue.length
+    for (let i = 0; i < this.workerQueue.length; i += 1) {
+      const existingPrio = this.intentPriority(this.workerQueue[i].intentId)
+      if (front ? prio >= existingPrio : prio > existingPrio) {
+        index = i
+        break
+      }
+    }
+    this.workerQueue.splice(index, 0, job)
+    return index + 1
+  }
+
+  shiftNextWorkerJob() {
+    if (this.workerQueue.length === 0) return null
+    let bestIndex = 0
+    let bestPrio = this.intentPriority(this.workerQueue[0].intentId)
+    for (let i = 1; i < this.workerQueue.length; i += 1) {
+      const prio = this.intentPriority(this.workerQueue[i].intentId)
+      if (prio > bestPrio) {
+        bestPrio = prio
+        bestIndex = i
+      }
+    }
+    return this.workerQueue.splice(bestIndex, 1)[0] ?? null
+  }
+
   async enqueueWorker({ intentId, parent = null, subagents = null, preset = undefined, signal = null }) {
     const resolvedPreset = preset !== undefined ? preset : (this.runtime?.presets?.worker ?? (this.runtime?.roleBinding ? null : 'vulfinder-worker'))
     const intent = this.store.state.intents[intentId]
@@ -630,15 +861,76 @@ export class VulfinderService {
       this.startWorkerJob(job)
       return { queued: false, intentId, activeWorkers: this.workerJobs.size, workerLimit: this.workerLimit, queueDepth: this.workerQueue.length }
     }
-    this.workerQueue.push(job)
+    const position = this.insertWorkerQueue(job)
     return {
       queued: true,
       intentId,
-      position: this.workerQueue.length,
+      position,
       activeWorkers: this.workerJobs.size,
       workerLimit: this.workerLimit,
       queueDepth: this.workerQueue.length,
     }
+  }
+
+  async enqueueInterruptedVerifications(signal = null) {
+    const results = []
+    for (const finding of Object.values(this.store.state.findings ?? {})) {
+      const ver = finding?.verification
+      if (!ver) continue
+      if (ver.status === 'verifying' || (ver.status === 'unverified' && ver.interrupted)) {
+        if (this.verifierJobs.has(finding.id) || this.verifierQueue.some((job) => job.findingId === finding.id)) continue
+        results.push(await this.enqueueVerifier({ findingId: finding.id, auto: false, signal }))
+      }
+    }
+    return results
+  }
+
+  needsImmediatePlannerOnStart() {
+    const state = this.store.state
+    const plannerSessionId = typeof state.plannerSessionId === 'string' ? state.plannerSessionId.trim() : ''
+    if (!plannerSessionId) return true
+    const canResume = typeof this.runtime?.canResumeSession === 'function'
+      ? this.runtime.canResumeSession()
+      : typeof this.runtime?.agents?.resume === 'function'
+    if (!canResume) return true
+    if (!this.hasActiveWork()) return true
+    const meta = state.plannerSessionMeta
+    if (!meta || meta.sessionId !== plannerSessionId || meta.parked !== true) return true
+    if ((state.goals ?? []).some((goal) => goal.status === 'open' && goal.reopenedAt)) return true
+    const watermark = deserializePlannerWatermark(meta.watermark)
+    if (!watermark) return true
+    if ((state.hints?.length ?? 0) > watermark.hintCount) return true
+    for (const factId of Object.keys(state.facts ?? {})) {
+      if (!watermark.factIds.has(factId)) return true
+    }
+    for (const finding of Object.values(state.findings ?? {})) {
+      const prev = watermark.findingSnapshots.get(finding.id)
+      if (!prev) return true
+      const curVer = finding.verification?.status ?? 'unverified'
+      if (prev.status !== finding.status) return true
+      if (prev.verificationStatus !== curVer && curVer !== 'verifying') return true
+    }
+    const env = state.environment ?? { status: 'idle', endpoints: [] }
+    const prevEnv = watermark.envSnapshot
+    if (
+      prevEnv
+      && (
+        prevEnv.status !== (env.status ?? 'idle')
+        || prevEnv.endpointsKey !== JSON.stringify(env.endpoints ?? [])
+        || prevEnv.notes !== (env.notes ?? '')
+        || prevEnv.blocker !== (env.blocker ?? null)
+      )
+    ) {
+      return true
+    }
+    for (const intent of Object.values(state.intents ?? {})) {
+      const prev = watermark.intentSnapshots.get(intent.id)
+      if (!prev) return true
+      if (['done', 'failed'].includes(intent.status) && (prev.status !== intent.status || prev.result !== (intent.result ?? null))) {
+        return true
+      }
+    }
+    return false
   }
 
   async enqueuePendingIntents(signal = null) {
@@ -706,7 +998,7 @@ export class VulfinderService {
             }).catch(() => {})
           }
           if (!this.workerQueue.some((item) => item.intentId === job.intentId)) {
-            this.workerQueue.unshift(job)
+            this.insertWorkerQueue(job, { front: true })
           }
           return { intentId: job.intentId, status: 'pending', requeuedForCapacity: true }
         }
@@ -714,7 +1006,7 @@ export class VulfinderService {
         // (prompt construction, state writes, etc.). Never leave a ghost running.
         const current = this.store.state.intents[job.intentId]
         if (current && ['pending', 'running'].includes(current.status)) {
-          const aborted = isAbortError(error) || this.abortController?.signal.aborted
+          const aborted = isAbortError(error) || this.abortController?.signal.aborted || Boolean(this.stopReason)
           await patchIntent(this.store, job.intentId, aborted
             ? (this.stopReason === 'cancel'
                 ? { status: 'cancelled', result: 'task cancelled' }
@@ -758,7 +1050,7 @@ export class VulfinderService {
       return await runWorkerAgent({ service: this, intentId, signal: taskSignal })
     } catch (error) {
       const current = store.state.intents[intentId]
-      if (isAbortError(error)) {
+      if (isAbortError(error) || taskSignal?.aborted || this.stopReason) {
         if (current && !['done', 'failed', 'cancelled'].includes(current.status)) {
           if (this.stopReason === 'cancel') {
             await patchIntent(store, intentId, { status: 'cancelled', result: 'task cancelled' })
@@ -778,14 +1070,14 @@ export class VulfinderService {
         }
         const job = this.workerJobs.get(intentId)
         if (job && !this.workerQueue.some((item) => item.intentId === intentId)) {
-          this.workerQueue.unshift({
+          this.insertWorkerQueue({
             intentId: job.intentId,
             parent: job.parent,
             subagents: job.subagents,
             preset: job.preset,
             signal: job.signal,
             usePlannerSpawn: job.usePlannerSpawn,
-          })
+          }, { front: true })
         }
         return { intentId, status: 'pending', requeuedForCapacity: true }
       }
@@ -825,11 +1117,13 @@ export class VulfinderService {
       // Automatic dispatch only: an explicit Planner/user request always verifies.
       const triage = triageFinding(finding, this.verifyMinScore)
       if (!triage.verify) {
-        const reason = `预估 CVSS ${triage.score.toFixed(1)} 低于复核阈值 ${triage.threshold.toFixed(1)}，判定为低价值，未自动复核；如需复核可在控制台点击“仍要复核”，或由 Planner 调用 verify_finding。`
-        await markFindingSkipped(this.store, findingId, { reason, threshold: triage.threshold })
-        await this.store.append({ type: 'milestone', payload: { kind: 'verification_skipped', findingId, score: triage.score, threshold: triage.threshold } })
+        const reason = triage.reason === 'high_privileges'
+          ? `预估利用前置条件需要高权限/管理员权限（PR:H，预估 CVSS ${triage.score.toFixed(1)}），未自动复核；如需复核（例如属于攻击链环节）可在控制台点击“仍要复核”，或由 Planner 调用 verify_finding。`
+          : `预估 CVSS ${triage.score.toFixed(1)} 低于复核阈值 ${triage.threshold.toFixed(1)}，判定为低价值，未自动复核；如需复核可在控制台点击“仍要复核”，或由 Planner 调用 verify_finding。`
+        await markFindingSkipped(this.store, findingId, { reason, threshold: triage.threshold, triageReason: triage.reason })
+        await this.store.append({ type: 'milestone', payload: { kind: 'verification_skipped', findingId, score: triage.score, threshold: triage.threshold, reason: triage.reason } })
         this.notifyProgress()
-        return { findingId, queued: false, skipped: true, status: 'skipped', estimateScore: triage.score, threshold: triage.threshold }
+        return { findingId, queued: false, skipped: true, status: 'skipped', triageReason: triage.reason, estimateScore: triage.score, threshold: triage.threshold }
       }
     }
     const ctx = this.lastPlannerContext
@@ -921,9 +1215,10 @@ export class VulfinderService {
           type: 'stats_added',
           payload: { patch: { agentRuns: (store.state.stats.agentRuns ?? 0) + 1 } },
         })
+        const effectiveParent = this.resolveDelegationParent(parent, subagents)
         runtime = new DshSubagentRuntime({
           subagents,
-          parent,
+          parent: effectiveParent,
           agents: this.runtime?.agents ?? null,
           presets: preset ? { verifier: preset } : {},
           roleBinding: Boolean(this.runtime?.roleBinding),
@@ -967,7 +1262,7 @@ export class VulfinderService {
       }
       return { findingId, status: store.state.findings[findingId]?.verification?.status ?? 'inconclusive' }
     } catch (error) {
-      if (isAbortError(error)) {
+      if (isAbortError(error) || taskSignal?.aborted || this.stopReason) {
         const current = store.state.findings[findingId]
         if (current?.verification?.status === 'verifying') {
           await store.append({
@@ -978,6 +1273,7 @@ export class VulfinderService {
                 verification: {
                   ...(current.verification ?? {}),
                   status: 'unverified',
+                  interrupted: true,
                 },
               },
             },
@@ -1089,9 +1385,10 @@ export class VulfinderService {
           type: 'stats_added',
           payload: { patch: { agentRuns: (store.state.stats.agentRuns ?? 0) + 1 } },
         })
+        const effectiveParent = this.resolveDelegationParent(parent, subagents)
         runtime = new DshSubagentRuntime({
           subagents,
-          parent,
+          parent: effectiveParent,
           agents: this.runtime?.agents ?? null,
           presets: preset ? { builder: preset } : {},
           roleBinding: Boolean(this.runtime?.roleBinding),
@@ -1255,7 +1552,7 @@ export class VulfinderService {
   drainWorkerQueue() {
     if (this.closed || this.store.state.status !== 'running' || this.stopReason) return
     while (this.canStartWorker() && this.workerQueue.length > 0) {
-      const job = this.workerQueue.shift()
+      const job = this.shiftNextWorkerJob()
       if (!job) break
       const intent = this.store.state.intents[job.intentId]
       if (!intent || intent.status !== 'pending') continue
@@ -1272,6 +1569,48 @@ export class VulfinderService {
   get verifyMinScore() {
     const stored = this.store.state.verifyMinScore
     return typeof stored === 'number' ? stored : DEFAULT_VERIFY_MIN_SCORE
+  }
+
+  get runtimePolicy() {
+    return normalizeRuntimePolicy(this.store.state.runtimePolicy)
+  }
+
+  get maxWorkerExploreSteps() {
+    if (!this.runtimePolicyUpdated && Object.hasOwn(this.rawConfig, 'maxWorkerExploreSteps')) {
+      return this.rawConfig.maxWorkerExploreSteps
+    }
+    return this.runtimePolicy.maxWorkerExploreSteps
+  }
+
+  get workerWrapupGraceMs() {
+    if (!this.runtimePolicyUpdated && Object.hasOwn(this.rawConfig, 'workerWrapupGraceMs')) {
+      return this.rawConfig.workerWrapupGraceMs
+    }
+    return this.runtimePolicy.workerWrapupGraceSeconds * 1000
+  }
+
+  get coldDebounceRounds() {
+    if (!this.runtimePolicyUpdated && Object.hasOwn(this.rawConfig, 'coldDebounceRounds')) {
+      return this.rawConfig.coldDebounceRounds
+    }
+    return this.runtimePolicy.coldDebounceRounds
+  }
+
+  async setRuntimePolicy(policy) {
+    const next = normalizeRuntimePolicy(policy)
+    const operation = this.workerLimitChanges.then(() => this.applyRuntimePolicy(next))
+    this.workerLimitChanges = operation.catch(() => {})
+    return operation
+  }
+
+  async applyRuntimePolicy(next) {
+    const acquired = !this.owner
+    await this.acquireOwnership()
+    try {
+      await this.store.append({ type: 'task_patch', payload: { patch: { runtimePolicy: next } } })
+      this.runtimePolicyUpdated = true
+      return this.status()
+    } finally { if (acquired && !this.doing) await this.releaseOwnership() }
   }
 
   async setVerifyMinScore(score) {
@@ -1404,6 +1743,10 @@ export class VulfinderService {
     if (intent.status !== 'pending') throw new Error(`intent ${intentId} is ${intent.status}, not pending`)
     this.assertBudget('agent')
     const taskSignal = this.abortController?.signal ?? signal
+    const existingSessionId = typeof intent.workerSessionId === 'string' && intent.workerSessionId.trim()
+      ? intent.workerSessionId.trim()
+      : null
+    const effectiveParent = this.resolveDelegationParent(parent, subagents)
     await patchIntent(store, intentId, {
       status: 'running',
       attempts: (intent.attempts ?? 0) + 1,
@@ -1415,11 +1758,24 @@ export class VulfinderService {
       type: 'stats_added',
       payload: { patch: { workerRuns: (store.state.stats.workerRuns ?? 0) + 1 } },
     })
-    const prompt = await workerAgentPrompt(store.state, store.state.intents[intentId])
+    const canResume = Boolean(existingSessionId && typeof this.runtime?.agents?.resume === 'function')
+    const priorSteps = canResume ? (Number(store.state.stats?.workerToolCalls?.[intentId] ?? 0) || 0) : 0
+    const maxSteps = this.maxWorkerExploreSteps
+    const resumeAtStepCeiling = Boolean(canResume && typeof maxSteps === 'number' && Number.isFinite(maxSteps) && maxSteps > 0 && priorSteps >= maxSteps)
+    const initialSteps = resumeAtStepCeiling ? maxSteps : priorSteps
+    let runtime
+    const runState = this.beginWorkerRun(intentId, taskSignal, () => runtime?.terminateSessions?.(), { initialSteps })
+    let wrapupNotice = null
+    if (resumeAtStepCeiling) {
+      wrapupNotice = this.enterWorkerWrapup(intentId)
+    }
+    const prompt = canResume
+      ? workerResumePrompt(store.state, store.state.intents[intentId], { usedSteps: priorSteps, maxSteps, wrapupNotice })
+      : await workerAgentPrompt(store.state, store.state.intents[intentId])
+    const fallbackPrompt = canResume ? () => workerAgentPrompt(store.state, store.state.intents[intentId]) : null
     const key = `worker:${intentId}:${newId('agent')}`
     const label = `vulfinder-worker-${intentId}`
     this.activeAgents.set(key, { key, role: 'worker', label, intentId, startedAt: nowIso() })
-    let runtime
     try {
       await store.append({
         type: 'stats_added',
@@ -1433,7 +1789,7 @@ export class VulfinderService {
       if (store.state.status !== 'running') throw abortError()
       runtime = new DshSubagentRuntime({
         subagents,
-        parent,
+        parent: effectiveParent,
         agents: this.runtime?.agents ?? null,
         presets: preset ? { worker: preset } : {},
         roleBinding: Boolean(this.runtime?.roleBinding),
@@ -1447,7 +1803,22 @@ export class VulfinderService {
       const result = await runtime.run({
         role: 'worker',
         prompt,
-        signal: taskSignal,
+        fallbackPrompt,
+        resumeSessionId: canResume ? existingSessionId : null,
+        onSessionStarted: async (childId, { resumed } = {}) => {
+          const activeEntry = this.activeAgents.get(key)
+          if (activeEntry) activeEntry.sessionId = childId
+          if (childId && store.state.intents[intentId]?.workerSessionId !== childId) {
+            await patchIntent(store, intentId, { workerSessionId: childId })
+          }
+          if (resumed) {
+            await store.append({
+              type: 'milestone',
+              payload: { kind: 'agent_resumed', role: 'worker', intentId, sessionId: childId },
+            }).catch(() => {})
+          }
+        },
+        signal: runState.signal,
         label,
         model: this.modelForRole('worker'),
         onTurnStopping: this.makeWorkerTurnStoppingGuard(intentId),
@@ -1455,16 +1826,27 @@ export class VulfinderService {
       })
       const current = store.state.intents[intentId]
       if (current && !['done', 'failed', 'cancelled'].includes(current.status)) {
-        await patchIntent(store, intentId, {
-          status: 'failed',
-          result: 'worker subagent returned without calling finish',
-          settledBy: 'runtime',
-        })
+        if (this.stopReason || (taskSignal?.aborted && !runState.graceTimedOut)) {
+          throw abortError()
+        }
+        if (runState.wrappingUp) {
+          await this.settleWorkerGraceTimeout(intentId)
+        } else {
+          await patchIntent(store, intentId, {
+            status: 'failed',
+            result: 'worker subagent returned without calling finish',
+            settledBy: 'runtime',
+          })
+        }
       }
-      return { intentId, status: store.state.intents[intentId]?.status ?? 'unknown', childId: result.childId ?? null }
+      return { intentId, status: store.state.intents[intentId]?.status ?? 'unknown', childId: result.childId ?? null, resumed: Boolean(result.resumed) }
     } catch (error) {
       const current = store.state.intents[intentId]
-      if (isAbortError(error)) {
+      if (isAbortError(error) || ((taskSignal?.aborted || this.stopReason) && !runState.graceTimedOut)) {
+        if (runState.graceTimedOut && !taskSignal?.aborted && !this.stopReason) {
+          await this.settleWorkerGraceTimeout(intentId)
+          return { intentId, status: store.state.intents[intentId]?.status ?? 'failed', reason: 'wrapup_timeout' }
+        }
         if (current && !['done', 'failed', 'cancelled'].includes(current.status)) {
           if (this.stopReason === 'cancel') {
             await patchIntent(store, intentId, { status: 'cancelled', result: 'task cancelled' })
@@ -1484,14 +1866,14 @@ export class VulfinderService {
         }
         const job = this.workerJobs.get(intentId)
         if (job && !this.workerQueue.some((item) => item.intentId === intentId)) {
-          this.workerQueue.unshift({
+          this.insertWorkerQueue({
             intentId: job.intentId,
             parent: job.parent,
             subagents: job.subagents,
             preset: job.preset,
             signal: job.signal,
             usePlannerSpawn: job.usePlannerSpawn,
-          })
+          }, { front: true })
         }
         return { intentId, status: 'pending', requeuedForCapacity: true }
       }
@@ -1504,6 +1886,7 @@ export class VulfinderService {
       }
       return { intentId, status: 'failed', error: error?.message ?? String(error) }
     } finally {
+      this.endWorkerRun(intentId)
       if (runtime) this.childRuntimes.delete(runtime)
       this.activeAgents.delete(key)
       // When dispatched via startWorkerJob, its `.finally()` deletes the job
@@ -1515,9 +1898,12 @@ export class VulfinderService {
     }
   }
 
-  async closePlannerSession() {
+  async closePlannerSession({ rotate = false } = {}) {
     const session = this.plannerSession
     this.plannerSession = null
+    if (rotate && (this.store?.state?.plannerSessionId || this.store?.state?.plannerSessionMeta)) {
+      await this.store.patchTask({ plannerSessionId: null, plannerSessionMeta: null }).catch(() => {})
+    }
     if (session?.handle) {
       await session.handle.close().catch(() => {})
     }
@@ -1525,11 +1911,20 @@ export class VulfinderService {
 
   /**
    * Run one Planner round, reusing the live persistent Planner session with a
-   * compact incremental delta prompt whenever possible. Automatically rotates
-   * after `maxPlannerRoundsPerSession` or falls back to a fresh session if the
-   * host runtime does not support persistent sessions.
+   * compact incremental delta prompt whenever possible, or resuming the
+   * persisted `plannerSessionId` across task interruptions. Automatically
+   * rotates after `maxPlannerRoundsPerSession` or falls back to a fresh session
+   * if the host runtime does not support persistent/resumable sessions.
    */
-  async runPlannerSessionRound({ buildInitialPrompt, buildDeltaPrompt, captureWatermark, mergeOwnDispatches = null, signal }) {
+  async runPlannerSessionRound({
+    buildInitialPrompt,
+    buildDeltaPrompt,
+    buildResumePrompt = null,
+    captureWatermark,
+    serializeWatermark = null,
+    mergeOwnDispatches = null,
+    signal,
+  }) {
     if (!this.runtime) throw new Error('this task was started without a DSH subagent runtime')
     throwIfAborted(signal)
     if (typeof this.runtime.openSession !== 'function') {
@@ -1544,8 +1939,15 @@ export class VulfinderService {
       const expired = Number.isFinite(maxPerSession) && maxPerSession > 0 && this.plannerSession.rounds >= maxPerSession
       const modelChanged = (this.plannerSession.modelKey ?? JSON.stringify(this.plannerSession.model ?? null)) !== modelKey
       if (!this.plannerSession.handle.reusable || this.plannerSession.handle.closed || expired || modelChanged) {
-        await this.closePlannerSession()
+        await this.closePlannerSession({ rotate: expired || modelChanged })
       }
+    }
+
+    const liveMeta = {
+      workerLimit: this.workerLimit,
+      activeWorkers: this.workerJobs.size,
+      queuedWorkers: this.workerQueue.length,
+      verifyingCount: this.verifierJobs.size + this.verifierQueue.length,
     }
 
     if (this.plannerSession?.handle?.reusable) {
@@ -1553,20 +1955,37 @@ export class VulfinderService {
       const nextRound = session.rounds + 1
       const deliveredWatermark = captureWatermark()
       const deltaPrompt = buildDeltaPrompt(session.watermark, {
+        ...liveMeta,
         sessionRound: nextRound,
-        workerLimit: this.workerLimit,
-        activeWorkers: this.workerJobs.size,
-        queuedWorkers: this.workerQueue.length,
-        verifyingCount: this.verifierJobs.size + this.verifierQueue.length,
       })
       if (!deltaPrompt) return { skipped: true, reason: 'no_new_updates' }
       const key = `planner:main:${newId('agent')}`
       const label = 'vulfinder-planner'
-      this.activeAgents.set(key, { key, role: 'planner', label, intentId: null, startedAt: nowIso() })
+      this.activeAgents.set(key, { key, role: 'planner', label, intentId: null, sessionId: session.childId ?? null, startedAt: nowIso() })
+      if (session.childId && serializeWatermark) {
+        await this.store.patchTask({
+          plannerSessionMeta: {
+            sessionId: session.childId,
+            rounds: session.rounds,
+            parked: false,
+            watermark: serializeWatermark(session.watermark),
+          },
+        }).catch(() => {})
+      }
       try {
         const result = await session.handle.send(deltaPrompt, signal)
         session.rounds = nextRound
         session.watermark = mergeOwnDispatches ? mergeOwnDispatches(deliveredWatermark) : deliveredWatermark
+        if (session.childId) {
+          await this.store.patchTask({
+            plannerSessionMeta: {
+              sessionId: session.childId,
+              rounds: nextRound,
+              parked: Boolean(session.handle.reusable),
+              watermark: serializeWatermark ? serializeWatermark(session.watermark) : null,
+            },
+          }).catch(() => {})
+        }
         if (!session.handle.reusable) this.plannerSession = null
         return result
       } catch (error) {
@@ -1583,8 +2002,25 @@ export class VulfinderService {
 
     throwIfAborted(signal)
     this.assertBudget('agent')
+    const persistedSessionId = typeof this.store.state.plannerSessionId === 'string' && this.store.state.plannerSessionId.trim()
+      ? this.store.state.plannerSessionId.trim()
+      : null
+    const persistedMeta = persistedSessionId && this.store.state.plannerSessionMeta?.sessionId === persistedSessionId
+      ? this.store.state.plannerSessionMeta
+      : null
+    const persistedRounds = Number(persistedMeta?.rounds ?? 1) || 1
+    const persistedExpired = Number.isFinite(maxPerSession) && maxPerSession > 0 && persistedRounds >= maxPerSession
+    const runtimeCanResume = typeof this.runtime.canResumeSession === 'function'
+      ? this.runtime.canResumeSession()
+      : typeof this.runtime.agents?.resume === 'function'
+    const shouldResumePlanner = Boolean(persistedSessionId && !persistedExpired && runtimeCanResume)
+
     const deliveredWatermark = captureWatermark()
-    const prompt = await buildInitialPrompt()
+    const nextResumeRound = persistedRounds + 1
+    const prompt = shouldResumePlanner && typeof buildResumePrompt === 'function'
+      ? buildResumePrompt(persistedMeta, { ...liveMeta, sessionRound: nextResumeRound })
+      : await buildInitialPrompt()
+    const fallbackPrompt = shouldResumePlanner ? buildInitialPrompt : null
     const key = `planner:main:${newId('agent')}`
     const label = 'vulfinder-planner'
     this.activeAgents.set(key, { key, role: 'planner', label, intentId: null, startedAt: nowIso() })
@@ -1600,19 +2036,52 @@ export class VulfinderService {
       const handle = await this.runtime.openSession({
         role: 'planner',
         prompt,
+        fallbackPrompt,
+        resumeSessionId: shouldResumePlanner ? persistedSessionId : null,
+        onSessionStarted: async (childId, { resumed } = {}) => {
+          const activeEntry = this.activeAgents.get(key)
+          if (activeEntry) activeEntry.sessionId = childId
+          if (childId) {
+            await this.store.patchTask({
+              plannerSessionId: childId,
+              plannerSessionMeta: {
+                sessionId: childId,
+                rounds: resumed ? persistedRounds : 0,
+                parked: false,
+                watermark: resumed ? (persistedMeta?.watermark ?? null) : null,
+              },
+            }).catch(() => {})
+          }
+          if (resumed) {
+            await this.store.append({
+              type: 'milestone',
+              payload: { kind: 'agent_resumed', role: 'planner', intentId: null, sessionId: childId },
+            }).catch(() => {})
+          }
+        },
         signal,
         label,
         model: plannerModel,
         onUsage: (info) => this.recordAgentUsage(info),
       })
-      if (handle.childId && this.store.state.plannerSessionId !== handle.childId) {
-        await this.store.patchTask({ plannerSessionId: handle.childId })
+      const completedRounds = handle.resumed ? nextResumeRound : 1
+      const mergedWatermark = mergeOwnDispatches ? mergeOwnDispatches(deliveredWatermark) : deliveredWatermark
+      if (handle.childId) {
+        await this.store.patchTask({
+          plannerSessionId: handle.childId,
+          plannerSessionMeta: {
+            sessionId: handle.childId,
+            rounds: completedRounds,
+            parked: Boolean(handle.reusable),
+            watermark: serializeWatermark ? serializeWatermark(mergedWatermark) : null,
+          },
+        })
       }
       if (handle.reusable) {
         this.plannerSession = {
           handle,
-          watermark: mergeOwnDispatches ? mergeOwnDispatches(deliveredWatermark) : deliveredWatermark,
-          rounds: 1,
+          watermark: mergedWatermark,
+          rounds: completedRounds,
           childId: handle.childId ?? null,
           model: plannerModel,
           modelKey,
@@ -1624,7 +2093,7 @@ export class VulfinderService {
     }
   }
 
-  async runAgent(role, { prompt, signal, intentId = null, onTurnStopping = null }) {
+  async runAgent(role, { prompt, fallbackPrompt = null, resumeSessionId = null, onSessionStarted = null, signal, intentId = null, onTurnStopping = null }) {
     if (!this.runtime) throw new Error('this task was started without a DSH subagent runtime')
     throwIfAborted(signal)
     this.assertBudget('agent')
@@ -1649,6 +2118,15 @@ export class VulfinderService {
       return await this.runtime.run({
         role,
         prompt,
+        fallbackPrompt,
+        resumeSessionId,
+        onSessionStarted: async (childId, meta) => {
+          const activeEntry = this.activeAgents.get(key)
+          if (activeEntry) activeEntry.sessionId = childId
+          if (typeof onSessionStarted === 'function') {
+            await onSessionStarted(childId, meta)
+          }
+        },
         signal,
         label,
         model: this.modelForRole(role),
@@ -1898,6 +2376,35 @@ export class VulfinderService {
       const reopening = FINISHED.has(status) || Boolean(this.store.state.goalMet)
       this.lastPlannerContext = null
       this.hostSlotBlocked = false
+      if (status === 'cancelled') {
+        for (const intent of Object.values(this.store.state.intents ?? {})) {
+          if (intent.status !== 'cancelled') continue
+          await patchIntent(this.store, intent.id, {
+            status: 'pending',
+            recoveredFrom: 'cancelled',
+            recoveredAt: nowIso(),
+            cancelledAt: null,
+            ...(intent.result === 'task cancelled' ? { result: null } : {}),
+          })
+        }
+      }
+      for (const finding of Object.values(this.store.state.findings ?? {})) {
+        if (finding?.verification?.status === 'verifying') {
+          await this.store.append({
+            type: 'finding_updated',
+            payload: {
+              id: finding.id,
+              patch: {
+                verification: {
+                  ...(finding.verification ?? {}),
+                  status: 'unverified',
+                  interrupted: true,
+                },
+              },
+            },
+          })
+        }
+      }
       if (reopening && (this.store.state.goalMet || this.store.state.goals.some((goal) => goal.status === 'met'))) {
         await this.store.append({ type: 'goal_reopened', payload: { from: status } })
       }
@@ -2067,6 +2574,7 @@ export class VulfinderService {
       model: state.model,
       roleModels: normalizeRoleModels(state.roleModels),
       verifyMinScore: typeof state.verifyMinScore === 'number' ? state.verifyMinScore : DEFAULT_VERIFY_MIN_SCORE,
+      runtimePolicy: normalizeRuntimePolicy(state.runtimePolicy),
       updatedAt: state.updatedAt,
     }
   }
@@ -2080,7 +2588,15 @@ export class VulfinderService {
    * full event log: a 2s browser poll must stay small even for a long task.
    */
   dashboard() {
-    return dashboardFromState(this.store.state, [...this.activeAgents.values()], this.workerLimit, this.workerQueue.length)
+    const view = dashboardFromState(this.store.state, [...this.activeAgents.values()], this.workerLimit, this.workerQueue.length)
+    // The wall-clock limit is per run. File-only history has no reliable run timer.
+    if (this.startedAt != null && (view.status === 'running' || view.status === 'paused_budget')) {
+      view.timeBudget = {
+        maxSeconds: this.config.maxSeconds,
+        elapsedSeconds: view.status === 'running' ? Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)) : null,
+      }
+    }
+    return view
   }
 
   async close() {
@@ -2095,6 +2611,7 @@ export class VulfinderService {
     }
     this.stopReason = 'close'
     this.closed = true
+    this.clearAllWorkerRuns()
     this.abortController?.abort()
     await this.disposeAgents()
     await this.clearWorkerQueue('pause')
@@ -2126,6 +2643,8 @@ export function dashboardFromState(state, activeAgents = [], workerLimit = undef
     workerQueueDepth: queueDepth,
     roleModels: normalizeRoleModels(state.roleModels),
     verifyMinScore: typeof state.verifyMinScore === 'number' ? state.verifyMinScore : DEFAULT_VERIFY_MIN_SCORE,
+    runtimePolicy: normalizeRuntimePolicy(state.runtimePolicy),
+    plannerSessionId: state.plannerSessionId ?? null,
     activeAgents,
     stats: state.stats,
     usage: state.usage,
@@ -2137,6 +2656,7 @@ export function dashboardFromState(state, activeAgents = [], workerLimit = undef
       priority: intent.priority,
       attempts: intent.attempts ?? 0,
       parentIds: intent.parentIds ?? [],
+      workerSessionId: intent.workerSessionId ?? null,
       result: intent.result ?? null,
       checkpoint: intent.checkpoint ?? null,
       createdAt: intent.createdAt,

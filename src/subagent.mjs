@@ -33,6 +33,12 @@ export function agentResultError(result, name = 'subagent') {
   })
 }
 
+const SUBAGENT_DELEGATION_CONTEXT =
+  'You are a delegated subagent: your permission scope was fixed when you were started and cannot be '
+  + 'widened from inside this session — operations that require approval are rejected automatically. '
+  + 'When the task needs access beyond that scope, do not retry the denied operation; state the '
+  + 'limitation in your reply so the delegating agent can handle it.'
+
 const NON_TEXT_CHUNK_TYPES = new Set([
   'reasoning',
   'reasoning-delta',
@@ -173,6 +179,10 @@ export class DshSubagentRuntime {
     this.openSessions = new Set()
   }
 
+  canResumeSession() {
+    return typeof this.agents?.resume === 'function'
+  }
+
   resolveModelOptions(model = null) {
     const requested = agentOptionsFromModel(model)
     if (requested?.provider || !this.getDefaultModel) return requested
@@ -221,29 +231,299 @@ export class DshSubagentRuntime {
     return { name, preset, request, reservedChildId }
   }
 
-  async run({ role, prompt, signal, label = null, model = null, onTurnStopping = null, onUsage = null }) {
+  async resumeActivation({ resumeSessionId, role, prompt, signal, label = null, model = null }) {
+    if (!this.canResumeSession()) {
+      throw Object.assign(new SubagentRuntimeError('DSH agents.resume is unavailable'), { code: 'NOT_RESUMABLE' })
+    }
     throwIfAborted(signal)
-    const { name, preset, request, reservedChildId } = this.prepareActivationRequest({ role, prompt, signal, label, model })
-    this.logger?.info?.(`[vulfinder] starting ${name} subagent${preset ? ` preset=${preset}` : ''}`)
-    const startup = Promise.resolve().then(() => {
+    const cleanId = String(resumeSessionId ?? '').trim()
+    if (!cleanId) {
+      throw Object.assign(new SubagentRuntimeError('resumeSessionId is empty'), { code: 'NOT_RESUMABLE' })
+    }
+    const name = label ?? `vulfinder-${role}`
+    const agentOptions = this.resolveModelOptions(model)
+    const preset = this.presets[role]
+    let boundChildId = null
+    if (!preset && this.roleBinding) {
+      boundChildId = cleanId
+      bindRoleChild(boundChildId, {
+        role,
+        subagents: this.subagents,
+        presets: this.presets,
+        logger: this.logger,
+      })
+    }
+
+    const setup = async (childCtx, child) => {
+      const presetsService = childCtx?.get?.('agentPresets') ?? childCtx?.agentPresets ?? null
+      const savedPreset = preset ?? child?.session?.header?.agentPreset ?? null
+      if (savedPreset && typeof presetsService?.mount === 'function') {
+        await presetsService.mount(childCtx, savedPreset)
+      } else if (this.parent?.ctx && typeof presetsService?.composeFrom === 'function') {
+        presetsService.composeFrom(childCtx, this.parent.ctx)
+      }
+      const sysPrompt = childCtx?.systemPrompt ?? childCtx?.get?.('systemPrompt') ?? null
+      if (sysPrompt?.context && typeof sysPrompt.getContextOrder === 'function') {
+        sysPrompt.context({
+          name: 'subagent:delegation',
+          order: sysPrompt.getContextOrder('SUBAGENT_DELEGATION'),
+          text: SUBAGENT_DELEGATION_CONTEXT,
+        })
+      }
+    }
+
+    let handle
+    try {
+      handle = await this.agents.resume({
+        resumeSessionId: cleanId,
+        ...(agentOptions ? { agentOptions } : {}),
+        signal,
+        setup,
+      })
+    } catch (error) {
+      if (boundChildId) releaseRoleChild(boundChildId)
+      throw error
+    }
+
+    const agent = handle?.agent
+    const childId = agent?.id ?? cleanId
+    if (agentOptions?.provider && agentOptions?.model && typeof agent?.model?.select === 'function') {
+      try {
+        const cur = agent.model.current?.()
+        const nextEffort = agentOptions.reasoningEffort
+        if (!cur || cur.provider !== agentOptions.provider || cur.model !== agentOptions.model || cur.reasoningEffort !== nextEffort) {
+          agent.model.select({
+            provider: agentOptions.provider,
+            model: agentOptions.model,
+            ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+          })
+        }
+      } catch (err) {
+        this.logger?.warn?.(`[vulfinder] failed to update model selection on resumed ${name}: ${err?.message ?? err}`)
+      }
+    }
+    try { agent?.inbox?.clear?.() } catch { /* ignore crash-remnant inbox clear failure */ }
+
+    let disposedByCaller = false
+    let disposePromise = null
+    const disposeHandle = ({ fromCaller = false } = {}) => {
+      if (fromCaller) disposedByCaller = true
+      disposePromise ??= (async () => {
+        try {
+          await handle?.dispose?.()
+        } finally {
+          if (boundChildId) {
+            releaseRoleChild(boundChildId)
+            boundChildId = null
+          }
+        }
+      })()
+      return disposePromise
+    }
+
+    const internalListeners = []
+    const addInternalListener = (event, fn) => {
+      if (typeof agent?.ctx?.on !== 'function') return
+      const off = agent.ctx.on(event, fn)
+      if (typeof off === 'function') internalListeners.push(off)
+    }
+    const cleanupInternalListeners = () => {
+      while (internalListeners.length > 0) {
+        try { internalListeners.pop()?.() } catch { /* ignore */ }
+      }
+    }
+
+    const outputStart = agent?.session?.seq ?? 0
+    const textTracker = createAssistantTextTracker()
+    let lastStreamText = ''
+    let failureAt = null
+    let failureError = null
+    let lastTurnEnd = null
+
+    addInternalListener('agent/assistant-stream', ({ frame } = {}) => {
+      if (!frame) return
+      if (frame.type === 'start') {
+        textTracker.reset()
+      } else if (frame.type === 'chunk' && frame.chunk?.type !== 'usage') {
+        textTracker.push(frame.chunk)
+      } else if (frame.type === 'end') {
+        const flushed = textTracker.flush()
+        if (flushed) lastStreamText = flushed
+      }
+    })
+    addInternalListener('agent/error', (payload = {}) => {
+      if (payload?.agent && payload.agent !== agent) return
+      failureAt = agent?.session?.seq ?? 0
+      failureError = payload?.error ?? payload?.diagnostic ?? null
+    })
+    addInternalListener('session/event', (_sess, event) => {
+      if (event?.type === 'turn/end') {
+        lastTurnEnd = event?.data?.reason ?? null
+        if (failureAt !== null && (event.seq ?? 0) >= failureAt) {
+          failureAt = null
+          failureError = null
+        }
+      }
+    })
+
+    const resultPromise = (async () => {
+      try {
+        // Yield once so run()/openSession() attaches onUsage & onTurnStopping before the turn starts.
+        await Promise.resolve()
+        if (disposedByCaller || signal?.aborted) {
+          return { text: '', stopReason: 'aborted' }
+        }
+        if (typeof agent?.followup === 'function') {
+          agent.followup({
+            id: newId('message'),
+            role: 'user',
+            content: [{ type: 'text', text: String(prompt ?? '') }],
+            source: { kind: 'user' },
+          })
+        } else if (typeof agent?.steer === 'function') {
+          agent.steer({
+            id: newId('message'),
+            role: 'user',
+            content: [{ type: 'text', text: String(prompt ?? '') }],
+            source: { kind: 'user' },
+          })
+        }
+        while (!disposedByCaller && !signal?.aborted) {
+          await agent?.whenIdle?.()
+          if (disposedByCaller || signal?.aborted) break
+          const nextTurnLen = agent?.inbox?.nextTurn?.length ?? 0
+          const nextStepLen = agent?.inbox?.nextStep?.length ?? 0
+          if (failureAt !== null || (nextTurnLen === 0 && nextStepLen === 0)) break
+          await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        const text = lastStreamText || extractAgentLastText(agent, outputStart)
+        let stopReason = 'completed'
+        let diagnostic = ''
+        if (disposedByCaller || signal?.aborted) {
+          stopReason = 'aborted'
+        } else if (failureAt !== null) {
+          stopReason = 'error'
+          diagnostic = typeof failureError === 'string' ? failureError : (failureError?.message ?? '')
+        } else if (lastTurnEnd?.kind) {
+          switch (lastTurnEnd.kind) {
+            case 'error':
+              stopReason = 'error'
+              diagnostic = String(lastTurnEnd.message ?? lastTurnEnd.diagnostic ?? '').trim()
+              break
+            case 'max-tokens':
+              stopReason = 'max-tokens'
+              break
+            case 'blocked':
+              stopReason = 'refusal'
+              break
+            case 'aborted':
+            case 'interrupted':
+              stopReason = 'aborted'
+              break
+            default:
+              stopReason = 'completed'
+              break
+          }
+        }
+        try { await agent?.ctx?.sessions?.flush?.(agent.session) } catch { /* best-effort flush */ }
+        return {
+          text,
+          stopReason,
+          ...(diagnostic ? { diagnostic } : {}),
+        }
+      } finally {
+        cleanupInternalListeners()
+        if (!disposedByCaller) {
+          await disposeHandle({ fromCaller: false }).catch(() => {})
+        }
+      }
+    })()
+
+    return {
+      childId,
+      name,
+      resumed: true,
+      result: resultPromise,
+      dispose: () => disposeHandle({ fromCaller: true }),
+    }
+  }
+
+  async startOrResumeActivation({ role, prompt, fallbackPrompt = null, resumeSessionId = null, signal, label = null, model = null, persistent = false }) {
+    const cleanResumeId = typeof resumeSessionId === 'string' ? resumeSessionId.trim() : ''
+    if (cleanResumeId && this.canResumeSession()) {
+      try {
+        this.logger?.info?.(`[vulfinder] resuming ${persistent ? 'persistent ' : ''}${label ?? `vulfinder-${role}`} session=${cleanResumeId}`)
+        const started = await this.resumeActivation({
+          resumeSessionId: cleanResumeId,
+          role,
+          prompt,
+          signal,
+          label,
+          model,
+        })
+        return {
+          name: started.name,
+          started,
+          reservedChildId: null,
+        }
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error
+        this.logger?.warn?.(`[vulfinder] could not resume ${role} session ${cleanResumeId}, falling back to fresh session: ${error?.message ?? error}`)
+      }
+    }
+    const effectivePrompt = cleanResumeId && fallbackPrompt != null
+      ? (typeof fallbackPrompt === 'function' ? await fallbackPrompt() : fallbackPrompt)
+      : prompt
+    const { name, preset, request, reservedChildId } = this.prepareActivationRequest({
+      role,
+      prompt: effectivePrompt,
+      signal,
+      label,
+      model,
+    })
+    this.logger?.info?.(`[vulfinder] starting ${persistent ? 'persistent ' : ''}${name} subagent${preset ? ` preset=${preset}` : ''}`)
+    try {
       throwIfAborted(signal)
-      return this.subagents.startActivation(request)
-    }).then(started => {
+      const started = await this.subagents.startActivation(request)
+      return { name, started, reservedChildId }
+    } catch (error) {
+      if (reservedChildId) releaseRoleChild(reservedChildId)
+      throw error
+    }
+  }
+
+  async run({ role, prompt, fallbackPrompt = null, resumeSessionId = null, onSessionStarted = null, signal, label = null, model = null, onTurnStopping = null, onUsage = null }) {
+    throwIfAborted(signal)
+    let reservedChildId = null
+    const startup = Promise.resolve().then(async () => {
+      throwIfAborted(signal)
+      const activated = await this.startOrResumeActivation({
+        role,
+        prompt,
+        fallbackPrompt,
+        resumeSessionId,
+        signal,
+        label,
+        model,
+        persistent: false,
+      })
+      reservedChildId = activated.reservedChildId
+      const { name, started } = activated
       if (started.childId) this.sessions.add(started.childId)
       // Observe rejection even if cancellation wins before we await the result.
       Promise.resolve(started.result).catch(() => {})
       const record = { role, name, started, disposing: null }
       this.active.add(record)
       return record
-    }, (error) => {
-      if (reservedChildId) releaseRoleChild(reservedChildId)
-      throw error
     })
     this.pending.add(startup)
     let record
     try { record = await startup } finally { this.pending.delete(startup) }
-    const { started } = record
+    const { name, started } = record
     const childId = started.childId ?? started.name ?? null
+    if (childId && typeof onSessionStarted === 'function') {
+      await Promise.resolve(onSessionStarted(childId, { resumed: Boolean(started.resumed) })).catch(() => {})
+    }
     const agent = childId ? this.agents?.get?.(childId) : null
     const listeners = []
     if (agent && typeof agent.ctx?.on === 'function') {
@@ -301,6 +581,7 @@ export class DshSubagentRuntime {
         role,
         text: textFromAgentResult(result),
         childId,
+        resumed: Boolean(started.resumed),
         raw: result,
       }
     } catch (error) {
@@ -326,29 +607,38 @@ export class DshSubagentRuntime {
    * When the host does not expose a live `Agent` with `ctx.on` + `steer`, this
    * transparently degrades to a single-round handle (`reusable: false`).
    */
-  async openSession({ role, prompt, signal, label = null, model = null, onUsage = null }) {
+  async openSession({ role, prompt, fallbackPrompt = null, resumeSessionId = null, onSessionStarted = null, signal, label = null, model = null, onUsage = null }) {
     throwIfAborted(signal)
-    const { name, preset, request, reservedChildId } = this.prepareActivationRequest({ role, prompt, signal, label, model })
-    this.logger?.info?.(`[vulfinder] starting persistent ${name} subagent${preset ? ` preset=${preset}` : ''}`)
-
-    const startup = Promise.resolve().then(() => {
+    let reservedChildId = null
+    const startup = Promise.resolve().then(async () => {
       throwIfAborted(signal)
-      return this.subagents.startActivation(request)
-    }).then((started) => {
+      const activated = await this.startOrResumeActivation({
+        role,
+        prompt,
+        fallbackPrompt,
+        resumeSessionId,
+        signal,
+        label,
+        model,
+        persistent: true,
+      })
+      reservedChildId = activated.reservedChildId
+      const { name, started } = activated
       if (started.childId) this.sessions.add(started.childId)
       Promise.resolve(started.result).catch(() => {})
       const record = { role, name, started, disposing: null }
       this.active.add(record)
       return record
-    }, (error) => {
-      if (reservedChildId) releaseRoleChild(reservedChildId)
-      throw error
     })
     this.pending.add(startup)
     let record
     try { record = await startup } finally { this.pending.delete(startup) }
-    const { started } = record
+    const { name, started } = record
     const childId = started.childId ?? started.name ?? null
+    const resumed = Boolean(started.resumed)
+    if (childId && typeof onSessionStarted === 'function') {
+      await Promise.resolve(onSessionStarted(childId, { resumed })).catch(() => {})
+    }
     const agent = childId ? this.agents?.get?.(childId) : null
     const canSteer = Boolean(
       agent
@@ -368,9 +658,10 @@ export class DshSubagentRuntime {
         if (failure) throw failure
         return {
           childId,
+          resumed,
           reusable: false,
           closed: true,
-          firstRound: { role, text: textFromAgentResult(result), childId, raw: result },
+          firstRound: { role, text: textFromAgentResult(result), childId, resumed, raw: result },
           async send() { throw new SubagentRuntimeError('session is not reusable') },
           async close() {},
         }
@@ -441,7 +732,7 @@ export class DshSubagentRuntime {
       const waiter = roundWaiter
       roundWaiter = null
       nextAction = Promise.withResolvers()
-      waiter?.resolve({ role, text, childId, reused: true })
+      waiter?.resolve({ role, text, childId, reused: true, resumed })
 
       const abort = () => releasePause({ action: 'close' })
       signal?.addEventListener?.('abort', abort, { once: true })
@@ -483,7 +774,7 @@ export class DshSubagentRuntime {
       if (failure) {
         waiter?.reject(failure)
       } else {
-        waiter?.resolve({ role, text: textFromAgentResult(result) || latestText, childId, raw: result })
+        waiter?.resolve({ role, text: textFromAgentResult(result) || latestText, childId, resumed, raw: result })
       }
       return result
     }, (error) => {
@@ -513,6 +804,7 @@ export class DshSubagentRuntime {
     const openSessions = this.openSessions
     const session = {
       childId,
+      resumed,
       get reusable() { return !closed && nextAction !== null },
       get closed() { return closed },
       firstRound,
@@ -605,13 +897,14 @@ export class DshSubagentRuntime {
   }
 }
 
-function extractAgentLastText(agent) {
+function extractAgentLastText(agent, minSeq = 0) {
   const events = agent?.session?.events
   if (!Array.isArray(events)) return ''
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]
+    if (minSeq > 0 && typeof event?.seq === 'number' && event.seq <= minSeq) break
     if (event?.type === 'assistant/message') {
-      const text = textFromAgentResult(event.payload ?? event.message ?? event)
+      const text = textFromAgentResult(event.payload ?? event.message ?? event?.data ?? event)
       if (text) return text
     }
   }
@@ -630,12 +923,12 @@ export class FakeSubagentRuntime {
     this.disposed = 0
   }
 
-  async run({ role, prompt, signal, label = null }) {
+  async run({ role, prompt, fallbackPrompt = null, resumeSessionId = null, onSessionStarted = null, signal, label = null }) {
     throwIfAborted(signal)
-    this.calls.push({ role, prompt, label })
+    this.calls.push({ role, prompt, label, resumeSessionId })
     const handler = this.handlers[role]
     if (!handler) throw new SubagentRuntimeError(`no fake subagent handler for role ${role}`)
-    return handler({ role, prompt, signal, label, runtime: this })
+    return handler({ role, prompt, fallbackPrompt, resumeSessionId, onSessionStarted, signal, label, runtime: this })
   }
 
   async disposeAll() {

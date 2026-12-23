@@ -70,6 +70,8 @@ async (page) => {
   await trigger.waitFor();
   await page.waitForFunction(() => document.querySelector(".vf-task-trigger").disabled);
   check((await trigger.innerText()).includes("暂无任务"), "empty task list disabled");
+  await page.getByText('已连接', {exact:true}).waitFor();
+  await page.getByText(/^暂无任务 · 列表同步/).waitFor();
   await page.unroute("**/vulfinder/api/tasks");
   await page.unroute("**/vulfinder/api/state?*");
   await page.goto("http://127.0.0.1:5173/");

@@ -5,6 +5,7 @@ import { composeProjectFor } from './env-docker.mjs'
 import { normalizeWorkerLimit } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
 import { normalizeVerifyMinScore } from './verify-threshold.mjs'
+import { normalizeRuntimePolicy } from './runtime-policy.mjs'
 import {
   abortError,
   atomicWriteJson,
@@ -30,6 +31,7 @@ function baseState(task) {
     model: task.model ?? null,
     roleModels: normalizeRoleModels(task.roleModels),
     verifyMinScore: normalizeVerifyMinScore(task.verifyMinScore),
+    runtimePolicy: normalizeRuntimePolicy(task.runtimePolicy),
     status: 'running',
     reason: null,
     owner: null,
@@ -41,7 +43,6 @@ function baseState(task) {
     intents: {},
     facts: {},
     findings: {},
-    assets: {},
     evidence: {},
     environment: {
       status: 'idle',
@@ -61,7 +62,9 @@ function baseState(task) {
     plannerNotes: '',
     plannerNotesUpdatedAt: null,
     lastPlannerSummary: '',
+    mainSessionId: task.mainSessionId ?? null,
     plannerSessionId: null,
+    plannerSessionMeta: null,
     usage: { calls: 0, inputTokens: 0, outputTokens: 0 },
     stats: { plannerRounds: 0, workerRuns: 0, toolCalls: 0, plannerToolCalls: 0, workerToolCalls: {} },
   }
@@ -149,7 +152,15 @@ export function applyEvent(state, event) {
     }
     case 'intent_patch': {
       const intent = state.intents[payload.id]
-      if (intent) Object.assign(intent, payload.patch, { updatedAt: event.at })
+      if (intent) {
+        const wasSettled = ['done', 'failed', 'cancelled'].includes(intent.status)
+        Object.assign(intent, payload.patch, { updatedAt: event.at })
+        if (!wasSettled && ['done', 'failed'].includes(intent.status) && intent.settledRound === undefined) {
+          intent.settledRound = state.stats?.plannerRounds ?? 0
+        } else if (intent.status === 'pending' || intent.status === 'running') {
+          delete intent.settledRound
+        }
+      }
       break
     }
     case 'fact_added': {
@@ -180,14 +191,6 @@ export function applyEvent(state, event) {
     case 'planner_round_summary':
       state.lastPlannerSummary = String(payload.summary ?? '')
       break
-    case 'asset_added':
-      state.assets[payload.asset.id] = payload.asset
-      break
-    case 'asset_updated': {
-      const asset = state.assets[payload.id]
-      if (asset) Object.assign(asset, payload.patch, { updatedAt: event.at })
-      break
-    }
     case 'evidence_added':
       state.evidence[payload.evidence.id] = payload.evidence
       break

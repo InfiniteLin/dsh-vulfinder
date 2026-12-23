@@ -18,6 +18,7 @@ frontend/.vite/
 
 # benchmark / scan output must never be committed
 挖漏测试/
+promo/
 
 # local scratch
 .tmp/

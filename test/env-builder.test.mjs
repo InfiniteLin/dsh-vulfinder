@@ -135,16 +135,22 @@ test('Builder auto-starts stopped Docker daemon, stages repo without Dockerfile,
   assert.equal(settled.status, 'ready')
   assert.equal(settled.containersCount, 1)
 
-  // 4. Worker sees endpoint & credentials (NOT container IDs) and cannot touch Docker tools
-  const workerCtx = workerContext(store.state, { id: 'i-1', summary: 'test', parentIds: [], assetIds: [] })
+  // 4. Worker sees endpoint, credentials & service/container names (NOT raw container IDs),
+  // can read own task container logs (read-only), and cannot exec/mutate Docker containers
+  const workerCtx = workerContext(store.state, { id: 'i-1', summary: 'test', parentIds: [] })
   assert.ok(workerCtx.includes(`http://127.0.0.1:${port}`))
   assert.ok(workerCtx.includes('admin / admin123'))
   assert.equal(workerCtx.includes('abcdef123456'), false, 'Worker prompt should not expose container internals')
 
   const worker = new ToolRuntime({ store, service, role: 'worker', intentId: 'i-1' })
-  for (const forbidden of ['docker_command', 'docker_logs', 'docker_exec_inspect', 'submit_environment']) {
+  for (const forbidden of ['docker_command', 'docker_exec_inspect', 'submit_environment']) {
     await assert.rejects(() => worker.execute(forbidden, {}), /not available to worker/)
   }
+  const workerLogs = await worker.execute('docker_logs', { container: 'web', tail: 50 })
+  assert.equal(workerLogs.error, undefined)
+  assert.match(workerLogs.stdout, /BLIND_RCE_LOG_ENTRY_99/)
+  const workerForeignLogs = await worker.execute('docker_logs', { container: 'unrelated-prod-db' })
+  assert.match(workerForeignLogs.error ?? '', /does not belong to this task/)
   // Worker CAN reach the ready 127.0.0.1 endpoint via http_request, while external hosts stay blocked
   const workerHttp = await worker.execute('http_request', { url: `http://127.0.0.1:${port}/api` })
   assert.equal(workerHttp.status, 200)

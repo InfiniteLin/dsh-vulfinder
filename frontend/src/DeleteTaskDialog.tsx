@@ -2,8 +2,8 @@ import React, { useEffect, useId, useRef } from "react";
 import { LoaderCircle, Trash2 } from "lucide-react";
 import type { TaskSummary } from "./types";
 
-export function DeleteTaskDialog({ task, busy, error, onConfirm, onClose }: {
-  task: TaskSummary; busy: boolean; error: string; onConfirm: () => void; onClose: () => void;
+export function DeleteTaskDialog({ task, demo, busy, error, onConfirm, onClose }: {
+  task: TaskSummary; demo: boolean; busy: boolean; error: string; onConfirm: () => void; onClose: () => void;
 }) {
   const title = useId(), description = useId();
   const panel = useRef<HTMLDivElement>(null);
@@ -25,14 +25,14 @@ export function DeleteTaskDialog({ task, busy, error, onConfirm, onClose }: {
           else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
         }
       }}>
-      <h3 id={title}>删除任务？</h3>
+      <h3 id={title}>移入回收站？</h3>
       <p className="vf-delete-task-name">{task.title || task.goal || "未命名任务"}</p>
-      <p id={description}>将先终止此任务及其关联 Agent 会话，再从任务列表移除。报告和证据保留在任务根目录的 .trash 回收目录中。目标工作区和会话历史会保留。</p>
+      <p id={description}>{demo ? "只移除演示记录，不更改磁盘文件。" : "将终止该任务及其关联会话，并从列表移除。整个任务目录会移入原存储位置的 .trash，文件仍占用磁盘空间。外部工作区和会话历史会保留。"}</p>
       {error && <p className="vf-delete-error" role="alert">{error}</p>}
       <div className="vf-dialog-actions">
         <button ref={cancel} disabled={busy} onClick={onClose}>取消</button>
         <button className="vf-danger-button" disabled={busy} onClick={onConfirm}>
-          {busy ? <LoaderCircle size={13} className="vf-spin" /> : <Trash2 size={13} />}{busy ? "正在终止并删除…" : error ? "重试删除" : "删除任务"}
+          {busy ? <LoaderCircle size={13} className="vf-spin" /> : <Trash2 size={13} />}{busy ? "正在移入…" : error ? "重试移入" : "移入回收站"}
         </button>
       </div>
     </div>

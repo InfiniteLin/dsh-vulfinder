@@ -164,7 +164,7 @@ export function VerifyThresholdSettingsPanel({ source, taskId, task, onSaved }: 
           />
         </label>
         <p className="vf-settings-hint">
-          低于阈值的发现会标为「低价值·未复核」并默认折叠；若该条目是攻击链环节，仍可在发现列表点击「仍要复核」或由 Planner 强制送验。
+          低于阈值或需管理员权限（PR:H）的发现会默认折叠、不自动消耗 Verifier；本地权限（AV:L）不受此限制。若该条目是攻击链环节，仍可在发现列表点击「仍要复核」或由 Planner 强制送验。
         </p>
         {dirty && !valid && <p className="vf-settings-error" role="alert">请输入 0 到 10 之间的数字（0 表示不设阈值、全部复核）。</p>}
         <div className="vf-settings-actions">
