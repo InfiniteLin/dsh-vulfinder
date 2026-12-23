@@ -15,7 +15,7 @@ import { redactSecrets } from '../src/util.mjs'
 import { workerReport } from './helpers/finding-report.mjs'
 
 test('redactSecrets preserves task-<uuid> paths while redacting real sk- API keys', () => {
-  const pocPath = 'D:\\Documents\\dsh-vulfinder\\tasks\\task-a6093319-19d2-4759-9545-7c91058222eb\\workspace\\poc\\exploit.py'
+  const pocPath = 'C:\\example\\dsh-vulfinder\\tasks\\task-00000000-0000-4000-8000-000000000001\\workspace\\poc\\exploit.py'
   const sample = `PoC: ${pocPath}\nHeader: sk-proj-1234567890abcdef`
   const redacted = redactSecrets(sample)
   assert.ok(redacted.includes(pocPath), 'task-<uuid> must never be corrupted into ta<redacted>')
@@ -26,7 +26,7 @@ test('redactSecrets preserves task-<uuid> paths while redacting real sk- API key
 test('Verifier generates standalone # 验证报告 with reproduction steps when verified and rejection reason when rejected', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vulfinder-ver-report-'))
   const store = await TaskStore.create(root, {
-    taskId: 'task-a6093319-19d2-4759-9545-7c91058222eb',
+    taskId: 'task-00000000-0000-4000-8000-000000000001',
     goal: 'Verify standalone verification reports',
     scope: ['127.0.0.1'],
   })
@@ -318,7 +318,7 @@ test('POSIX bash/sh wrapper injects Docker labels and teardown cleans compose-ne
   assert.match(bashWrapped.argv[2], /vulfinder\.owner=intent-42/)
   assert.match(bashWrapped.argv[2], /vulfinder\.ephemeral=true/)
 
-  const taskId = 'task-a6093319-19d2-4759-9545-7c91058222eb'
+  const taskId = 'task-00000000-0000-4000-8000-000000000001'
   const composeProject = composeProjectFor(taskId)
   const calls = []
   const removedContainers = new Set()
@@ -340,7 +340,7 @@ test('POSIX bash/sh wrapper injects Docker labels and teardown cleans compose-ne
       const allRows = [
         {
           ID: 'preexisting-user-container-0001',
-          Names: 'loving_kare',
+          Names: 'existing_app',
           Image: 'ubuntu:20.04',
           Networks: 'bridge',
           Mounts: '',
@@ -348,18 +348,18 @@ test('POSIX bash/sh wrapper injects Docker labels and teardown cleans compose-ne
         },
         {
           ID: 'python-spawned-on-compose-net-0002',
-          Names: 'vf-rbac-verifier-community',
-          Image: 'langgenius/dify-api:1.20.0',
+          Names: 'vf-helper-verifier',
+          Image: 'example/target-api:1.0.0',
           Networks: `${composeProject}_default`,
           Mounts: '',
           Labels: '',
         },
         {
           ID: 'unlabeled-mounted-container-0003',
-          Names: 'amazing_lehmann',
+          Names: 'temp_worker',
           Image: 'golang:1.24-bookworm',
           Networks: 'bridge',
-          Mounts: '/mnt/e/挖漏比赛/Dify/dify-1.20.0',
+          Mounts: '/mnt/c/targets/demo-app/src',
           Labels: '',
         },
       ].filter((r) => !removedContainers.has(r.ID))
@@ -378,7 +378,7 @@ test('POSIX bash/sh wrapper injects Docker labels and teardown cleans compose-ne
       if (filterIdx < 0) {
         const nets = [
           { ID: 'net-bridge', Name: 'bridge', Labels: '' },
-          { ID: 'net-leaked-vf', Name: 'vf-dify-net', Labels: '' },
+          { ID: 'net-leaked-vf', Name: 'vf-demo-net', Labels: '' },
         ].filter((n) => !removedNetworks.has(n.ID))
         return { code: 0, stdout: nets.map((n) => JSON.stringify(n)).join('\n'), stderr: '' }
       }
@@ -391,8 +391,8 @@ test('POSIX bash/sh wrapper injects Docker labels and teardown cleans compose-ne
     taskId,
     composeProject,
     baseline: { containers: ['preexisting-user-container-0001'], networks: ['net-bridge'] },
-    taskDir: 'E:\\挖漏比赛\\Dify',
-    knownImages: ['langgenius/dify-api:1.20.0'],
+    taskDir: 'C:\\targets\\demo-app',
+    knownImages: ['example/target-api:1.0.0'],
     runCmd,
   })
 

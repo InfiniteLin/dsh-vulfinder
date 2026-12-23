@@ -12,7 +12,7 @@ await mkdir(output, { recursive: true })
 const root = await mkdtemp(path.join(output, 'task-lifecycle-fixture-'))
 const history = await TaskStore.create(root, { taskId: 'task-history-fixture', title: '已完成的历史任务', goal: 'Keep historical evidence' })
 await history.patchTask({ status: 'done' }); await history.close()
-const store = await TaskStore.create(root, { taskId: 'task-paused-fixture', title: 'mailcow 漏洞挖掘', goal: 'Isolated paused-task lifecycle fixture' })
+const store = await TaskStore.create(root, { taskId: 'task-paused-fixture', title: '示例靶场审计', goal: 'Isolated paused-task lifecycle fixture' })
 await store.patchTask({ status: 'paused_error', reason: 'fixture' })
 await writeFile(path.join(store.dir, 'artifacts', 'evidence.txt'), 'retained evidence')
 const state = { mainCancelled: 0, childCancelled: 0, cancelRequests: 0, deleteRequests: 0 }
