@@ -1,4 +1,4 @@
-# dsh-vulfinder
+# <img src="docs/assets/whale.png" alt="" width="56" height="56" align="absmiddle"> dsh-vulfinder
 
 **DeepSeek Harness (DSH) 原生多智能体自主漏洞挖掘插件**，面向授权安全测试、源代码审计与安全基准测试（Benchmark / CTF）。
 

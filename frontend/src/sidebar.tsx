@@ -1,5 +1,5 @@
 import React from "react";
-import { GitBranch } from "lucide-react";
+import { WhaleIcon } from "./WhaleIcon";
 import { Console } from "./Console";
 import { liveSource } from "./data";
 import {
@@ -31,7 +31,7 @@ export function apply(ctx: SidebarContext) {
       description: "追踪意图、事实与漏洞发现的探索链路",
       order: 35,
       single: true,
-      icon: (size: number) => React.createElement(GitBranch, { size }),
+      icon: (size: number) => React.createElement(WhaleIcon, { size }),
       component: (props: HostTabProps) =>
         React.createElement(
           React.Fragment,

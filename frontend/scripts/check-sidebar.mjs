@@ -46,9 +46,15 @@ plugin.apply({
   },
 });
 assert.equal(tab.id, "vulfinder:console");
+const whale = await readFile(new URL("../src/whale.png", import.meta.url));
+const iconSrc = `src="data:image/png;base64,${whale.toString("base64")}"`;
+const icon = renderToStaticMarkup(tab.icon(16));
+assert.ok(icon.includes(iconSrc), "The sidebar icon should embed the whale PNG");
+assert.match(icon, /width="16" height="16"/);
 assert.equal(typeof tab.component, "function");
 const html = renderToStaticMarkup(tab.component({ visible: true }));
 assert.match(html, /vf-console/);
+assert.ok(html.includes(iconSrc), "The console header should use the same whale PNG");
 assert.match(html, /data-vf-theme="light"/);
 assert.match(html, /vf-graph-wrap/); // bundled stylesheet includes canvas sizing
 assert.match(html, /漏洞控制台/);

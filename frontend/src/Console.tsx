@@ -7,6 +7,7 @@ import React, {
   useState,
 } from "react";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
+import { WhaleIcon } from "./WhaleIcon";
 import {
   Activity,
   ArrowUpRight,
@@ -17,7 +18,6 @@ import {
   Crosshair,
   FileCheck2,
   FlaskConical,
-  GitBranch,
   Layers3,
   List,
   LoaderCircle,
@@ -930,7 +930,7 @@ export function Console({
     <div className="vf-console" data-vf-theme={theme}>
       <header className="vf-header">
         <div className="vf-brand">
-          <GitBranch size={15} />
+          <WhaleIcon />
           <span>漏洞控制台</span>
         </div>
         <div className="vf-header-actions">

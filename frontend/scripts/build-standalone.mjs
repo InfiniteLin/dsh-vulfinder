@@ -17,7 +17,7 @@ await build({
   jsx: "automatic",
   minify: true,
   legalComments: "none",
-  loader: { ".css": "text" },
+  loader: { ".css": "text", ".png": "dataurl" },
   define: { "process.env.NODE_ENV": '"production"' },
   outfile,
 });

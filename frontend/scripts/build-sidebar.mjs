@@ -17,7 +17,7 @@ const result = await build({
   tsconfigRaw: { compilerOptions: { jsx: "react" } },
   external: ["react", "react-dom"],
   define: { "process.env.NODE_ENV": '"production"' },
-  loader: { ".css": "text" },
+  loader: { ".css": "text", ".png": "dataurl" },
 });
 const output = `/* Vulfinder sidebar. Source: frontend/src. AGPL-3.0-only. */\nwindow.__ModuleLoader__.load({id:'dsh-vulfinder',factory:(require)=>{var module={exports:{}};var exports=module.exports;${result.outputFiles[0].text}\nreturn module.exports;}});\n`;
 await mkdir(path.join(root, "dist/sidebar"), { recursive: true });
