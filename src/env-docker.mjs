@@ -301,13 +301,14 @@ export async function listTaskNetworks({ taskId, composeProject, runCmd, signal 
   return [...byId.values()]
 }
 
-export async function captureDockerBaseline({ runCmd, signal = null }) {
+export async function captureDockerBaseline({ runCmd, cwd = null, signal = null }) {
+  const workdir = cwd || os.tmpdir()
   const containers = new Set()
   const networks = new Set()
   try {
     const cRes = await runCmd({
       argv: ['docker', 'ps', '-a', '--no-trunc', '--format', '{{json .}}'],
-      cwd: os.tmpdir(),
+      cwd: workdir,
       timeoutMs: 10_000,
       signal,
     })
@@ -326,7 +327,7 @@ export async function captureDockerBaseline({ runCmd, signal = null }) {
   try {
     const nRes = await runCmd({
       argv: ['docker', 'network', 'ls', '--no-trunc', '--format', '{{json .}}'],
-      cwd: os.tmpdir(),
+      cwd: workdir,
       timeoutMs: 10_000,
       signal,
     })
@@ -473,9 +474,9 @@ export async function stageTaskSubdir({ taskRoot, envRoot, sourceSubdir = '.', d
   }
 }
 
-export async function cleanupOwnerContainers({ taskId, ownerId, runCmd, logger = null }) {
+export async function cleanupOwnerContainers({ taskId, ownerId, runCmd, cwd = null, logger = null }) {
   if (!taskId || !ownerId) return { removedContainers: [], removedNetworks: [] }
-  const cwd = os.tmpdir()
+  const workdir = cwd || os.tmpdir()
   const removedContainers = []
   const removedNetworks = []
   try {
@@ -485,12 +486,12 @@ export async function cleanupOwnerContainers({ taskId, ownerId, runCmd, logger =
         '--filter', `label=${taskDockerLabel(taskId)}`,
         '--filter', `label=${ownerDockerLabel(ownerId)}`,
       ],
-      cwd,
+      cwd: workdir,
       timeoutMs: 15_000,
     })
     const ids = (res.stdout ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
     if (ids.length > 0) {
-      await runCmd({ argv: ['docker', 'rm', '-f', '-v', ...ids], cwd, timeoutMs: 20_000 })
+      await runCmd({ argv: ['docker', 'rm', '-f', '-v', ...ids], cwd: workdir, timeoutMs: 20_000 })
       removedContainers.push(...ids)
     }
   } catch (error) {
@@ -503,12 +504,12 @@ export async function cleanupOwnerContainers({ taskId, ownerId, runCmd, logger =
         '--filter', `label=${taskDockerLabel(taskId)}`,
         '--filter', `label=${ownerDockerLabel(ownerId)}`,
       ],
-      cwd,
+      cwd: workdir,
       timeoutMs: 10_000,
     })
     const netIds = (nets.stdout ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
     if (netIds.length > 0) {
-      await runCmd({ argv: ['docker', 'network', 'rm', ...netIds], cwd, timeoutMs: 10_000 })
+      await runCmd({ argv: ['docker', 'network', 'rm', ...netIds], cwd: workdir, timeoutMs: 10_000 })
       removedNetworks.push(...netIds)
     }
   } catch {
@@ -550,10 +551,11 @@ async function findPostBaselineLeaks({
     toPosixMountVariant(taskDir),
   ].filter(Boolean).map((p) => p.toLowerCase())
 
+  const workdir = storeDir && existsSync(storeDir) ? storeDir : os.tmpdir()
   try {
     const res = await runCmd({
       argv: ['docker', 'ps', '-a', '--no-trunc', '--format', '{{json .}}'],
-      cwd: os.tmpdir(),
+      cwd: workdir,
       timeoutMs: 15_000,
     })
     if (res.code === 0 && res.stdout) {
@@ -591,7 +593,7 @@ async function findPostBaselineLeaks({
   try {
     const nRes = await runCmd({
       argv: ['docker', 'network', 'ls', '--no-trunc', '--format', '{{json .}}'],
-      cwd: os.tmpdir(),
+      cwd: workdir,
       timeoutMs: 10_000,
     })
     if (nRes.code === 0 && nRes.stdout) {
@@ -636,7 +638,9 @@ export async function teardownDockerEnvironment({
   runCmd,
   logger = null,
 }) {
-  const cwd = envDir && existsSync(envDir) ? envDir : os.tmpdir()
+  const cwd = envDir && existsSync(envDir)
+    ? envDir
+    : (storeDir && existsSync(storeDir) ? storeDir : os.tmpdir())
   // 1. Remove any non-compose containers attached to task networks FIRST so
   //    `docker compose down` does not fail with "network has active endpoints".
   try {

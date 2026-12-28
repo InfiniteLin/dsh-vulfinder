@@ -65,6 +65,9 @@ function baseState(task) {
     mainSessionId: task.mainSessionId ?? null,
     plannerSessionId: null,
     plannerSessionMeta: null,
+    archived: Boolean(task.archived),
+    archivedAt: task.archivedAt ?? null,
+    archiveMeta: task.archiveMeta ?? null,
     usage: { calls: 0, inputTokens: 0, outputTokens: 0 },
     stats: { plannerRounds: 0, workerRuns: 0, toolCalls: 0, plannerToolCalls: 0, workerToolCalls: {} },
   }
@@ -96,10 +99,13 @@ function taskMetaFromState(state) {
   return {
     taskId: state.taskId,
     title: state.title ?? null,
+    mainSessionId: state.mainSessionId ?? null,
     status: state.status,
     reason: state.reason ?? null,
     goal: state.goal,
     goalMet: Boolean(state.goalMet),
+    archived: Boolean(state.archived),
+    archivedAt: state.archivedAt ?? null,
     updatedAt: state.updatedAt,
   }
 }
@@ -281,6 +287,7 @@ export class TaskStore {
     this.state = null
     this.waiters = new Set()
     this.writeChain = Promise.resolve()
+    this.metaDirty = false
     this.snapshotDirty = false
     this.snapshotTimer = null
     this.snapshotDelayMs = 250
@@ -300,12 +307,17 @@ export class TaskStore {
     return store
   }
 
-  async open() {
+  open() {
+    // Lease changes may reload a store while final writes are queued.
+    return this.enqueueWrite(() => this.loadPersistedState())
+  }
+
+  async loadPersistedState() {
     if (this.retired) throw new Error('task has been deleted')
     const snapshot = await readSnapshot(this.stateFile)
     if (snapshot) {
       this.state = snapshot
-      const events = await this.readEvents()
+      const events = await this.readSnapshotTail(snapshot.seq)
       for (const event of events) {
         if (event.seq > this.state.seq) applyEvent(this.state, event)
       }
@@ -336,40 +348,47 @@ export class TaskStore {
     return this
   }
 
+  enqueueWrite(write) {
+    const operation = this.writeChain.then(write)
+    // Surface the failure to its caller, but allow the next independent write.
+    this.writeChain = operation.catch(() => {})
+    return operation
+  }
+
   async append(event) {
-    if (this.retired) throw new Error('task has been deleted')
     throwIfAborted(event.signal)
-    const seq = (this.state?.seq ?? 0) + 1
-    const full = {
-      seq,
-      at: nowIso(),
-      type: event.type,
-      taskId: this.taskId,
-      payload: event.payload ?? {},
-    }
-    if (!this.state) {
-      throw new Error('store not initialized')
-    }
-    applyEvent(this.state, full)
-    const deferSnapshot = DEFERRED_SNAPSHOT_EVENTS.has(event.type)
-    const writeMeta = META_EVENTS.has(event.type)
-    const snapshot = deferSnapshot ? null : serializeSnapshot(this.state)
-    const meta = writeMeta ? taskMetaFromState(this.state) : null
-    if (!deferSnapshot) {
-      this.clearSnapshotTimer()
-      this.snapshotDirty = false
-    } else {
+    return this.enqueueWrite(async () => {
+      if (this.retired) throw new Error('task has been deleted')
+      if (!this.state) throw new Error('store not initialized')
+      throwIfAborted(event.signal)
+      const full = {
+        seq: this.state.seq + 1,
+        at: nowIso(),
+        type: event.type,
+        taskId: this.taskId,
+        payload: event.payload ?? {},
+      }
+      // Commit the journal first. Only committed events advance the sequence.
+      await fs.appendFile(this.eventsFile, JSON.stringify(full) + '\n', 'utf8')
+      applyEvent(this.state, full)
       this.snapshotDirty = true
-    }
-    this.writeChain = this.writeChain.then(async () => {
-      await fs.appendFile(this.eventsFile, `${JSON.stringify(full)}\n`, 'utf8')
-      if (snapshot) await atomicWriteJson(this.stateFile, snapshot)
-      if (meta) await atomicWriteJson(this.metaFile, meta)
+      this.metaDirty ||= META_EVENTS.has(event.type)
+      if (DEFERRED_SNAPSHOT_EVENTS.has(event.type)) {
+        this.scheduleSnapshotFlush()
+      } else {
+        this.clearSnapshotTimer()
+        await this.writeSnapshot()
+      }
+      this.notify()
+      return full
     })
-    await this.writeChain
-    if (deferSnapshot) this.scheduleSnapshotFlush()
-    this.notify()
-    return full
+  }
+
+  async writeSnapshot() {
+    await atomicWriteJson(this.stateFile, serializeSnapshot(this.state))
+    if (this.metaDirty) await atomicWriteJson(this.metaFile, taskMetaFromState(this.state))
+    this.metaDirty = false
+    this.snapshotDirty = false
   }
 
   clearSnapshotTimer() {
@@ -389,22 +408,12 @@ export class TaskStore {
   }
 
   async flush() {
-    this.clearSnapshotTimer()
-    if (this.retired) return this.writeChain
-    if (!this.state) {
-      await this.writeChain
-      return
-    }
-    if (this.snapshotDirty) {
-      this.snapshotDirty = false
-      const snapshot = serializeSnapshot(this.state)
-      const meta = taskMetaFromState(this.state)
-      this.writeChain = this.writeChain.then(async () => {
-        await atomicWriteJson(this.stateFile, snapshot)
-        await atomicWriteJson(this.metaFile, meta)
-      })
-    }
-    await this.writeChain
+    return this.enqueueWrite(async () => {
+      this.clearSnapshotTimer()
+      if (this.retired || !this.state || !this.snapshotDirty) return
+      this.metaDirty = true
+      await this.writeSnapshot()
+    })
   }
 
   async findPersistedReportMarkdown(findingId) {
@@ -422,6 +431,41 @@ export class TaskStore {
 
   notify() {
     for (const waiter of this.waiters) waiter()
+  }
+
+  // Journal entries are ordered by sequence. Grow the read window backwards
+  // until it includes the snapshot boundary, even for older snapshots without
+  // byte offsets. Skip the first partial line before decoding UTF-8.
+  async readSnapshotTail(seq) {
+    if (!Number.isSafeInteger(seq) || seq < 1) return this.readEvents()
+    const file = await fs.open(this.eventsFile, 'r').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return null
+    })
+    if (!file) return []
+    try {
+      const { size } = await file.stat()
+      for (let window = 8192; ; window *= 2) {
+        const start = Math.max(0, size - window)
+        const bytes = Buffer.allocUnsafe(size - start)
+        const { bytesRead } = await file.read(bytes, 0, bytes.length, start)
+        if (bytesRead !== bytes.length) return this.readEvents()
+        const offset = start ? bytes.indexOf(10) + 1 : 0
+        if (start && !offset) continue
+        const lines = bytes.toString('utf8', offset).split('\n')
+        const tail = []
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (!lines[i]) continue
+          const event = parseJson(lines[i])
+          if (!event) continue
+          if (event.seq <= seq) return tail.reverse()
+          tail.push(event)
+        }
+        if (!start || tail.at(-1)?.seq === seq + 1) return tail.reverse()
+      }
+    } finally {
+      await file.close()
+    }
   }
 
   async readEvents() {
@@ -480,8 +524,7 @@ export class TaskStore {
   }
 
   async close() {
-    await this.flush().catch(() => {})
-    this.waiters.clear()
+    try { await this.flush() } finally { this.waiters.clear() }
   }
 
   async assertDirectDirectory() {

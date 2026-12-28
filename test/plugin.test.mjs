@@ -62,7 +62,7 @@ test('apply mounts through ctx.inject and exposes a disposer', async (t) => {
       },
     },
     inject(services, callback) {
-      if (services.includes('agents')) return
+      if (services.includes('agents') || services.includes('sessions') || services.includes('sessionQuery')) return
       assert.equal(Array.isArray(services), true)
       if (services.includes('subagents')) return
       if (services.includes('agentPresets')) {

@@ -10,6 +10,20 @@ import { normalizeRuntimePolicy } from './runtime-policy.mjs'
 const managers = new Map()
 const key = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
 const unique = paths => [...new Map(paths.map(value => [key(value), path.resolve(value)])).values()]
+const VALID_CONSOLE_PLACEMENTS = new Set(['both', 'center', 'sidebar'])
+
+export function normalizeConsolePlacement(input, { strict = false } = {}) {
+  if (input === undefined || input === null || input === '') {
+    if (strict) throw new Error('consolePlacement must be one of: both, center, sidebar')
+    return 'both'
+  }
+  const value = typeof input === 'string' ? input.trim().toLowerCase() : ''
+  if (!VALID_CONSOLE_PLACEMENTS.has(value)) {
+    if (strict) throw new Error('consolePlacement must be one of: both, center, sidebar')
+    return 'both'
+  }
+  return value
+}
 
 export function storageSettingsFor(defaultDir = process.cwd()) {
   const id = key(defaultDir)
@@ -31,17 +45,22 @@ export class StorageSettings {
     try { config = JSON.parse(await readFile(this.file, 'utf8')) }
     catch (error) { if (error.code !== 'ENOENT') throw new Error(`无法读取存储设置：${error.message}`) }
     const storageDir = this.validate(config.storageDir ?? this.defaultDir)
-    const history = Array.isArray(config.storageRoots) ? config.storageRoots.map(value => this.validate(value)) : []
+    const hasSavedRoots = Array.isArray(config.storageRoots) && config.storageRoots.length > 0
+    const history = hasSavedRoots ? config.storageRoots.map(value => this.validate(value)) : []
+    const storageRoots = hasSavedRoots
+      ? unique([storageDir, ...history])
+      : unique([storageDir, this.defaultDir])
     return {
       storageDir,
       tasksDir: path.join(storageDir, 'tasks'),
       defaultDir: this.defaultDir,
       settingsFile: this.file,
-      storageRoots: unique([storageDir, this.defaultDir, ...history]),
+      storageRoots,
       defaultWorkerLimit: normalizeWorkerLimit(config.defaultWorkerLimit),
       defaultRoleModels: normalizeRoleModels(config.defaultRoleModels),
       defaultVerifyMinScore: normalizeVerifyMinScore(config.defaultVerifyMinScore),
       defaultRuntimePolicy: normalizeRuntimePolicy(config.defaultRuntimePolicy),
+      consolePlacement: normalizeConsolePlacement(config.consolePlacement),
     }
   }
 
@@ -54,6 +73,7 @@ export class StorageSettings {
       defaultRoleModels: overrides.defaultRoleModels ?? previous.defaultRoleModels,
       defaultVerifyMinScore: Object.hasOwn(overrides, 'defaultVerifyMinScore') ? overrides.defaultVerifyMinScore : previous.defaultVerifyMinScore,
       defaultRuntimePolicy: overrides.defaultRuntimePolicy ?? previous.defaultRuntimePolicy,
+      consolePlacement: overrides.consolePlacement ?? previous.consolePlacement ?? 'both',
     }
   }
 
@@ -100,6 +120,23 @@ export class StorageSettings {
     throw new Error(`task not found: ${taskId}`)
   }
 
+  removeStorageRoot(input) {
+    const operation = this.writes.then(async () => {
+      const target = this.validate(input)
+      const previous = await this.get()
+      if (key(target) === key(previous.storageDir)) {
+        throw new Error('不能移除当前正在使用的存储根目录')
+      }
+      const nextRoots = previous.storageRoots.filter(dir => key(dir) !== key(target))
+      await atomicWriteJson(this.file, this._serialize(previous, {
+        storageRoots: unique([previous.storageDir, ...nextRoots]),
+      }))
+      return this.get()
+    })
+    this.writes = operation.catch(() => {})
+    return operation
+  }
+
   saveDefaultWorkerLimit(input) {
     const limit = normalizeWorkerLimit(input)
     const operation = this.writes.then(async () => {
@@ -138,6 +175,17 @@ export class StorageSettings {
     const operation = this.writes.then(async () => {
       const previous = await this.get()
       await atomicWriteJson(this.file, this._serialize(previous, { defaultRuntimePolicy: runtimePolicy }))
+      return this.get()
+    })
+    this.writes = operation.catch(() => {})
+    return operation
+  }
+
+  saveConsolePlacement(input) {
+    const consolePlacement = normalizeConsolePlacement(input, { strict: true })
+    const operation = this.writes.then(async () => {
+      const previous = await this.get()
+      await atomicWriteJson(this.file, this._serialize(previous, { consolePlacement }))
       return this.get()
     })
     this.writes = operation.catch(() => {})

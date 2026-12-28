@@ -19,6 +19,30 @@ export interface Fact {
   intentId?: string | null;
   evidenceIds?: string[];
 }
+export type HumanReviewStatus =
+  | "pending"
+  | "confirmed"
+  | "false_positive"
+  | "duplicate"
+  | "insufficient_evidence"
+  | "fixed"
+  | "submitted";
+
+export interface HumanReviewHistoryEntry {
+  at: string;
+  fromStatus: HumanReviewStatus;
+  toStatus: HumanReviewStatus;
+  note: string;
+  previousNote?: string;
+}
+
+export interface HumanReview {
+  status: HumanReviewStatus;
+  note: string;
+  reviewedAt: string | null;
+  history: HumanReviewHistoryEntry[];
+}
+
 export interface Finding {
   id: string;
   title: string;
@@ -35,6 +59,11 @@ export interface Finding {
     skippedAt?: string | null;
     verifiedAt?: string | null;
   };
+  humanReview?: HumanReview;
+  humanVerified?: boolean;
+  humanVerifiedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
   evidenceIds?: string[];
   intentId?: string | null;
   factIds?: string[];
@@ -62,12 +91,23 @@ export interface TaskSummary {
   title?: string;
   goal: string;
   status: string;
+  mainSessionId?: string | null;
   active?: boolean;
+  archived?: boolean;
+  archivedAt?: string | null;
+  archiveMeta?: {
+    source?: string;
+    importedAt?: string;
+    originalTaskId?: string;
+    renamed?: boolean;
+    exportedAt?: string | null;
+  } | null;
   terminationStatus?: 'stopping' | 'failed' | 'complete' | null;
   terminationError?: string | null;
   updatedAt?: string;
   artifactDir?: string;
 }
+export type ConsolePlacement = "both" | "center" | "sidebar";
 export type RoleName = "planner" | "worker" | "verifier" | "builder";
 export interface RoleModels {
   planner: string | null;
@@ -95,6 +135,7 @@ export interface RuntimePolicy {
 }
 export interface Snapshot extends TaskSummary {
   reason?: string | null;
+  taskDir?: string | null;
   goalMet?: boolean;
   scope?: unknown;
   constraints?: string[];
@@ -103,6 +144,7 @@ export interface Snapshot extends TaskSummary {
   roleModels?: RoleModels;
   verifyMinScore?: number;
   runtimePolicy?: RuntimePolicy;
+  mainSessionId?: string | null;
   plannerSessionId?: string | null;
   activeAgents?: {
     key: string;
@@ -147,6 +189,19 @@ export interface DataSource {
   state(id: string, signal?: AbortSignal): Promise<Snapshot>;
   settings(signal?: AbortSignal): Promise<StorageSettings>;
   storageUsage(index: number, signal?: AbortSignal): Promise<StorageUsage>;
+  emptyTrash?(index: number, expectedRoot: string): Promise<{ root: string; removedCount: number; freedBytes: number; remainingCount: number }>;
+  clearStorageCache?(index: number, expectedRoot: string): Promise<{ root: string; freedBytes: number }>;
+  migrateStorageRoot?(index: number, expectedRoot: string, expectedTarget: string, removeSourceTrash?: boolean): Promise<{
+    sourceRoot: string;
+    targetRoot: string;
+    migratedTasks: string[];
+    skippedTasks: { taskId: string; reason: string }[];
+    removedTrashCount: number;
+    freedBytes: number;
+    sourceEmpty: boolean;
+    unregistered: boolean;
+    settings: StorageSettings;
+  }>;
   saveSettings(storageDir: string): Promise<StorageSettings>;
   report(taskId: string, findingId: string, signal?: AbortSignal): Promise<string>;
   verificationReport(taskId: string, findingId: string, signal?: AbortSignal): Promise<string>;
@@ -159,7 +214,225 @@ export interface DataSource {
   configureRoleModels(taskId: string | null, roleModels: RoleModels): Promise<{ roleModels: RoleModels; defaultRoleModels: RoleModels; appliedToTask: boolean }>;
   configureVerifyThreshold(taskId: string | null, verifyMinScore: number): Promise<{ verifyMinScore: number; defaultVerifyMinScore?: number; appliedToTask: boolean }>;
   configureRuntimePolicy(taskId: string | null, runtimePolicy: RuntimePolicy): Promise<{ runtimePolicy: RuntimePolicy; defaultRuntimePolicy?: RuntimePolicy; appliedToTask: boolean }>;
+  configurePlacement(placement: ConsolePlacement): Promise<{ consolePlacement: ConsolePlacement }>;
   verifyFinding(taskId: string, findingId: string): Promise<{ findingId: string; status: string; queued?: boolean }>;
+  setFindingHumanVerified?(taskId: string, findingId: string, verified: boolean): Promise<{ taskId: string; findingId: string; humanReview?: HumanReview; humanVerified: boolean; humanVerifiedAt: string | null }>;
+  setFindingHumanReview?(taskId: string, findingId: string, update: { status?: HumanReviewStatus; note?: string }): Promise<{ taskId: string; findingId: string; humanReview: HumanReview; humanVerified: boolean; humanVerifiedAt: string | null }>;
+  costs?(taskId: string, signal?: AbortSignal): Promise<TaskCostReport>;
+  timeline?(taskId: string, signal?: AbortSignal): Promise<TaskTimelineReport>;
+  checkArchive?(taskId: string, mode: "full" | "reports", signal?: AbortSignal): Promise<ArchiveIntegrityReport>;
+  exportArchiveUrl?(taskId: string, mode: "full" | "reports"): string;
+  importArchive?(file: Blob | File, options?: { readOnly?: boolean; conflict?: "rename" | "reject" }): Promise<ArchiveImportResult>;
+  setTaskArchived?(taskId: string, archived: boolean): Promise<{ taskId: string; archived: boolean; archivedAt: string | null }>;
+}
+
+export type TimelineCategory = "lifecycle" | "environment" | "error" | "finding" | "execution" | "budget" | "review";
+export type TimelineSeverity = "info" | "success" | "warning" | "error";
+
+export interface TimelineItem {
+  id: string;
+  seq: number;
+  at: string;
+  category: TimelineCategory;
+  severity: TimelineSeverity;
+  kind: string;
+  title: string;
+  summary: string;
+  error: string | null;
+  important: boolean;
+  refs?: { findingId?: string | null; intentId?: string | null } | null;
+  snapshot: {
+    status: string;
+    envStatus: string;
+    intentsTotal: number;
+    intentsDone: number;
+    intentsRunning: number;
+    intentsFailed: number;
+    factsTotal: number;
+    findingsTotal: number;
+    verifiedTotal: number;
+    toolCalls: number;
+    modelCalls: number;
+    inputTokens: number;
+    outputTokens: number;
+  };
+  cost: {
+    cumulativeCost: number | null;
+    deltaCost: number | null;
+    cumulativeTokens: number;
+    deltaTokens: number;
+    symbol: string;
+    priced: boolean;
+    source: "meter" | "usage";
+  };
+  detail: unknown;
+}
+
+export interface TaskTimelineReport {
+  taskId: string;
+  title: string;
+  status: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+  durationMs: number | null;
+  currency: string;
+  symbol: string;
+  meterAvailable: boolean;
+  totalEventsRead: number;
+  summary: {
+    totalItems: number;
+    importantCount: number;
+    errorCount: number;
+    pauseCount: number;
+    findingCount: number;
+    totalCost: number | null;
+    totalTokens: number;
+  };
+  items: TimelineItem[];
+}
+
+export interface ArchiveCheckItem {
+  key: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+}
+
+export interface ArchiveIntegrityReport {
+  taskId: string;
+  mode: "full" | "reports";
+  ok: boolean;
+  checkedAt: string;
+  warnings: string[];
+  errors: string[];
+  checks: ArchiveCheckItem[];
+  summary: {
+    fileCount: number;
+    totalBytes: number;
+    findingsCount: number;
+    reportsCount: number;
+    verificationReportsCount: number;
+    eventsCount: number;
+    missingFiles: string[];
+  };
+}
+
+export interface ArchiveImportResult {
+  taskId: string;
+  originalTaskId: string;
+  renamed: boolean;
+  archived: boolean;
+  title: string;
+  status: string;
+  findingsCount: number;
+  intentsCount: number;
+  importedAt: string;
+}
+
+export type CostRole = "main" | "planner" | "builder" | "worker" | "verifier" | "subagent";
+
+export interface CostModelRow {
+  key: string;
+  provider: string;
+  model: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+  totalTokens: number;
+  calls: number;
+  cost: number;
+  apiCost: number;
+  costUsd: number;
+  priced: boolean;
+  sessionCount?: number;
+  tokenShare?: number;
+  costShare?: number;
+}
+
+export interface CostRoleSummary {
+  role: CostRole;
+  count: number;
+  totalTokens: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  calls: number;
+  cost: number;
+  apiCost: number;
+  tokenShare: number;
+  costShare: number;
+}
+
+export interface CostSessionNode {
+  id: string;
+  parentId: string | null;
+  isRoot: boolean;
+  role: CostRole;
+  badge: string;
+  title: string;
+  subtitle: string | null;
+  intentId: string | null;
+  status: string;
+  live: boolean;
+  startedAt: string | null;
+  endedAt: string | null;
+  durationMs: number | null;
+  steps: number;
+  turns: number;
+  calls: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  cost: number;
+  totalCostWithPlan: number;
+  apiCost: number;
+  costUsd: number;
+  priced: boolean;
+  hasLedger: boolean;
+  byModel: CostModelRow[];
+  tokenShare: number;
+  costShare: number;
+  subtreeTokens: number;
+  subtreeCost: number;
+  descendantCount: number;
+}
+
+export interface TaskCostReport {
+  taskId: string;
+  title: string;
+  rootSessionId: string | null;
+  currency: string;
+  symbol: string;
+  showTotalWithPlan: boolean;
+  meterAvailable: boolean;
+  generatedAt: string;
+  totals: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    reasoning: number;
+    totalTokens: number;
+    cacheHitRate: number;
+    calls: number;
+    cost: number;
+    totalCostWithPlan: number;
+    apiCost: number;
+    costUsd: number;
+    sessionCount: number;
+    pricedSessionCount: number;
+    unpricedSessionCount: number;
+    durationMs: number | null;
+  };
+  byRole: CostRoleSummary[];
+  byModel: CostModelRow[];
+  sessions: CostSessionNode[];
 }
 export interface StorageUsage {
   root: string;
@@ -168,12 +441,14 @@ export interface StorageUsage {
   trash: { count: number; bytes: number; partial: boolean; records: {
     taskId: string; bytes: number; modifiedAt: number; partial: boolean;
   }[] };
+  cache?: { count: number; bytes: number; partial: boolean };
 }
 export interface StorageSettings {
   defaultWorkerLimit: number | null;
   defaultRoleModels?: RoleModels;
   defaultVerifyMinScore?: number;
   defaultRuntimePolicy?: RuntimePolicy;
+  consolePlacement?: ConsolePlacement;
   storageDir: string;
   tasksDir: string;
   defaultDir: string;

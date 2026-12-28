@@ -133,6 +133,8 @@ dsh plugin add <path-to>/dsh-vulfinder
 - 报告统一包含 6 个标准章节：`漏洞名称`、`影响版本范围`、`利用前置条件`、`使用效果`、`漏洞成因`、`PoC绝对路径`。
 - 后端根据 Verifier 提交的 CVSS 3.1 基础向量自动计算分值与等级：**危急（9.0–10.0）**、**高危（7.0–8.9）**、**中危（4.0–6.9）**、**低危（0.1–3.9）**；不可利用、纯理论、不可复现或已有公开 PoC 的条目标记为「不计」。
 - 在控制台的 **「发现」** 标签页或图谱发现节点中，可直接预览并下载漏洞报告及独立复核报告（Markdown），也可对跳过自动复核的条目手动触发复核。
+- **人工复核**：支持为每条发现标注人工状态（待复核 / 已确认 / 误报 / 重复 / 证据不足 / 已修复 / 已提交）、附加备注并保留变更历史，同时支持按 CVSS、人工复核状态、自动复核状态或时间排序筛选。
+- **费用与时间线**：提供 **「费用」** 与 **「时间线」** 视图，查看 Token/费用明细与任务关键事件脉络。
 
 ### 控制台设置与任务管理
 
@@ -141,9 +143,11 @@ dsh plugin add <path-to>/dsh-vulfinder
 - **Worker 并发上限**：设置正整数或勾选「不设上限」（默认 `3`，同时约束 Verifier 队列并发），支持即时生效并保存为新任务默认值。
 - **自动复核阈值**：设置自动派发 Verifier 的最低预估 CVSS 3.1 分值（默认 `4.0`，范围 `0–10`，`0` 表示全部自动复核）；低于阈值的条目可在发现列表按需手动触发复核。
 - **运行策略**：配置单意图探索步数上限（默认 `200`，可不设上限）、临终收尾宽限时长（默认 `120s`）与冷分支折叠轮次（默认 `3` 轮），支持即时生效并保存为默认值。
+- **控制台显示位置**：支持选择在侧边栏、主区域或两者同时显示控制台入口（`sidebar` / `center` / `both`）。
 - **分角色模型配置**：为 Planner、Worker、Verifier、Builder 单独选择宿主可用模型（留空则继承宿主默认模型）。
+- **任务归档与导入导出**：支持将任务归档切换、校验并导出/导入 `.zip` 归档包。
 - **终止与移入回收站**　终止后任务仍在列表中。确认移入回收站后，任务从列表移除，整个任务目录移至原存储根目录的 `.trash/`。文件仍占用磁盘空间，外部工作区和会话历史会保留。
-- **存储占用**　在「设置 → 存储」选择已登记的目录，点击「统计存储占用」。页面分别列出任务文件和回收文件的大小。保留提醒只在查看统计时显示，以回收目录最后修改时间为准，默认 30 天，不会自动移除文件。
+- **存储占用与维护**　在「设置 → 存储」选择已登记的目录，点击「统计存储占用」。页面分别列出任务文件和回收文件的大小，并支持清空回收站、清理缓存与迁移存储根目录。保留提醒只在查看统计时显示，以回收目录最后修改时间为准，默认 30 天，不会自动移除文件。
 - **用量**　在「设置 → 任务」查看本轮时间预算、累计调用次数和已上报的 Token 数量。历史任务缺少计时信息时不推算已有用量。费用以账单为准。
 
 ---
@@ -243,13 +247,26 @@ node scripts/cli.mjs list --dir .vulfinder
 | `GET /vulfinder/api/report?taskId=&findingId=` | 读取单条漏洞报告（附加 `&download=1` 下载 `.md`） |
 | `GET /vulfinder/api/verification-report?taskId=&findingId=` | 读取独立复核报告（附加 `&download=1` 下载 `.md`） |
 | `GET /vulfinder/api/models` | 查询宿主可用模型目录 |
-| `GET /vulfinder/api/settings` | 读取存储目录、默认并发、复核阈值与分角色模型设置 |
+| `GET /vulfinder/api/presets` | 查询宿主可用预设列表 |
+| `GET /vulfinder/api/costs` | 查询任务费用与 Token 用量明细 |
+| `GET /vulfinder/api/timeline` | 查询任务时间线事件 |
+| `GET /vulfinder/api/archive/check` | 校验任务归档状态 |
+| `GET /vulfinder/api/archive/export` | 导出任务为 `.zip` 归档包 |
+| `GET /vulfinder/api/settings` | 读取存储目录、默认并发、复核阈值、显示位置与分角色模型设置 |
 | `GET /vulfinder/api/storage-usage` | 按已登记的目录序号读取文件大小统计和最近修改的回收记录，仅在用户请求时统计 |
 | `POST /vulfinder/api/settings` | 修改新任务的产物存储根目录 |
+| `POST /vulfinder/api/placement` | 修改控制台显示位置（`both` / `center` / `sidebar`） |
 | `POST /vulfinder/api/config` | 修改任务或默认的 Worker 并发上限 |
 | `POST /vulfinder/api/verify-threshold` | 修改任务或默认的自动复核 CVSS 阈值 |
 | `POST /vulfinder/api/runtime-policy` | 修改任务或默认的运行策略（探索步数上限、收尾宽限、冷分支折叠） |
 | `POST /vulfinder/api/verify` | 手动为单条漏洞发现派发独立复核 |
+| `POST /vulfinder/api/finding-human-review` | 更新漏洞发现的人工复核状态与备注（保留历史记录） |
+| `POST /vulfinder/api/finding-human-verify` | 快捷更新漏洞发现的人工核实标记 |
+| `POST /vulfinder/api/archive/toggle` | 切换任务归档状态 |
+| `POST /vulfinder/api/archive/import` | 导入任务 `.zip` 归档包 |
+| `POST /vulfinder/api/storage-empty-trash` | 清空回收站目录 |
+| `POST /vulfinder/api/storage-clear-cache` | 清理存储缓存文件 |
+| `POST /vulfinder/api/storage-migrate-root` | 迁移任务产物存储根目录 |
 | `POST /vulfinder/api/role-models` | 修改任务或默认的分角色模型配置 |
 | `POST /vulfinder/api/pause` | 暂停指定任务 |
 | `POST /vulfinder/api/resume` | 恢复已暂停的任务 |

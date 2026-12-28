@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, Search, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Lock, Search, Trash2, Upload, X } from "lucide-react";
 import type { TaskSummary } from "./types";
 
 function displayTitle(task?: TaskSummary) {
@@ -20,11 +20,12 @@ function updatedAt(value?: string) {
   });
 }
 
-export function TaskSwitcher({ tasks, taskId, onChange, onDelete, renderStatus, disabled = false }: {
+export function TaskSwitcher({ tasks, taskId, onChange, onDelete, onOpenImport, renderStatus, disabled = false }: {
   tasks: TaskSummary[];
   taskId: string;
   onChange: (id: string) => void;
   onDelete: (task: TaskSummary) => void;
+  onOpenImport?: () => void;
   renderStatus: (status: string) => React.ReactNode;
   disabled?: boolean;
 }) {
@@ -66,6 +67,11 @@ export function TaskSwitcher({ tasks, taskId, onChange, onDelete, renderStatus, 
           }
         }}>
         <span className="vf-task-title">{displayTitle(selected) || (tasks.length ? "选择任务" : "暂无任务")}</span>
+        {selected?.archived && (
+          <span className="vf-archive-pill" title="归档只读任务">
+            <Lock size={10} /> 只读
+          </span>
+        )}
         {selected && renderStatus(selected.status)}
         <ChevronDown size={14} className={open ? "is-open" : ""} />
       </button>
@@ -106,6 +112,11 @@ export function TaskSwitcher({ tasks, taskId, onChange, onDelete, renderStatus, 
                 </span>
                 <span className="vf-task-option-meta">
                   {renderStatus(task.status)}
+                  {task.archived && (
+                    <span className="vf-archive-pill">
+                      <Lock size={9} /> 归档只读
+                    </span>
+                  )}
                   <code title={task.taskId}>{task.taskId}</code>
                   {updatedAt(task.updatedAt) && <time dateTime={task.updatedAt}>{updatedAt(task.updatedAt)}</time>}
                 </span>
@@ -116,6 +127,17 @@ export function TaskSwitcher({ tasks, taskId, onChange, onDelete, renderStatus, 
             ))}
             {!filtered.length && <div className="vf-task-no-results" role="status">没有匹配的任务，试试其他名称或 ID</div>}
           </div>
+          {onOpenImport && (
+            <div className="vf-task-popover-footer">
+              <button
+                type="button"
+                className="vf-text-button"
+                onClick={() => { close(); onOpenImport(); }}
+              >
+                <Upload size={12} /> 导入历史任务 (ZIP)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

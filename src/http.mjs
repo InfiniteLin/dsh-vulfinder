@@ -4,23 +4,28 @@ import { TaskStore, listTaskIds } from './store.mjs'
 import { dashboardFromState, isTaskOwnerAlive, VulfinderService } from './service.mjs'
 import { activeTaskIds, resolveService } from './registry.mjs'
 import { APP_CSS, APP_JS, renderAppPage } from './console-app.mjs'
-import { storageSettingsFor } from './storage-settings.mjs'
-import { storageUsage } from './storage-usage.mjs'
+import { storageSettingsFor, normalizeConsolePlacement } from './storage-settings.mjs'
+import { clearStorageCache, emptyTrash, migrateStorageRoot, storageUsage } from './storage-usage.mjs'
 import { readFindingReport, readVerificationReport } from './finding-reports.mjs'
 import { normalizeWorkerLimit } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
 import { normalizeVerifyMinScore } from './verify-threshold.mjs'
 import { normalizeRuntimePolicy } from './runtime-policy.mjs'
+import { buildTaskCostReport } from './task-costs.mjs'
+import { buildTaskTimeline } from './task-timeline.mjs'
+import { checkTaskIntegrity, exportTaskArchiveStream, importTaskArchive } from './task-archive.mjs'
+import { isValidHumanReviewStatus } from './human-review.mjs'
 
 /**
  * Same-origin console API. Reads never start, pause or resume a task; the only
  * lifecycle writes are task cancellation/deletion, concurrency, role models and storage settings. Reading older
  * tasks may backfill missing report artifacts; it never changes their events.
  */
-export function createVulfinderHttpHandler({ dir, logger = null, presets = null, models = null, resolveExecution = null }) {
+export function createVulfinderHttpHandler({ dir, logger = null, presets = null, models = null, resolveExecution = null, resolveMainSessionId = null, resolveTaskCosts = null }) {
   const storage = storageSettingsFor(path.resolve(dir))
   const operations = new Map()
   const reads = new Map()
+  const legacySessions = new Map()
   let measuringStorage = false
   const readTask = async (taskId, action) => {
     if (operations.get(taskId)?.kind === 'delete') throw Object.assign(new Error('任务正在删除'), { statusCode: 409 })
@@ -67,6 +72,28 @@ export function createVulfinderHttpHandler({ dir, logger = null, presets = null,
           operations.set(taskId, { kind, promise })
         }
         return json(res, 200, await operations.get(taskId).promise)
+      }
+
+      if (suffix === '/api/placement') {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!/^application\/json\b/i.test(req.headers?.['content-type'] ?? '')) {
+          return json(res, 415, { error: 'content-type must be application/json' })
+        }
+        if (req.headers?.origin) {
+          try {
+            if (new URL(req.headers.origin).host !== req.headers.host) {
+              return json(res, 403, { error: 'cross-origin placement writes are not allowed' })
+            }
+          } catch { return json(res, 403, { error: 'invalid origin' }) }
+        }
+        let input = null
+        try { input = JSON.parse(await readBody(req) || '{}') } catch { return json(res, 400, { error: 'invalid JSON body' }) }
+        let consolePlacement
+        try {
+          consolePlacement = normalizeConsolePlacement(input?.consolePlacement, { strict: true })
+        } catch (error) { return json(res, 400, { error: error.message }) }
+        const saved = await storage.saveConsolePlacement(consolePlacement)
+        return json(res, 200, { consolePlacement: saved.consolePlacement })
       }
 
       if (suffix === '/api/settings') {
@@ -243,11 +270,200 @@ export function createVulfinderHttpHandler({ dir, logger = null, presets = null,
         return json(res, 200, await verifyFinding({ taskId, findingId }))
       }
 
+      if (suffix === '/api/finding-human-verify') {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!/^application\/json\b/i.test(req.headers?.['content-type'] ?? '')) {
+          return json(res, 415, { error: 'content-type must be application/json' })
+        }
+        if (req.headers?.origin) {
+          try {
+            if (new URL(req.headers.origin).host !== req.headers.host) {
+              return json(res, 403, { error: 'cross-origin human verification writes are not allowed' })
+            }
+          } catch { return json(res, 403, { error: 'invalid origin' }) }
+        }
+        let input = null
+        try { input = JSON.parse(await readBody(req) || '{}') } catch { return json(res, 400, { error: 'invalid JSON body' }) }
+        const taskId = typeof input?.taskId === 'string' ? input.taskId.trim() : ''
+        const findingId = typeof input?.findingId === 'string' ? input.findingId.trim() : ''
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(taskId) || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(findingId)) {
+          return json(res, 400, { error: 'valid taskId and findingId are required' })
+        }
+        if (typeof input?.verified !== 'boolean') {
+          return json(res, 400, { error: 'verified must be a boolean' })
+        }
+        return json(res, 200, await setFindingHumanVerified(storage, {
+          taskId,
+          findingId,
+          verified: input.verified,
+          logger,
+        }))
+      }
+
+      if (suffix === '/api/finding-human-review') {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!/^application\/json\b/i.test(req.headers?.['content-type'] ?? '')) {
+          return json(res, 415, { error: 'content-type must be application/json' })
+        }
+        if (req.headers?.origin) {
+          try {
+            if (new URL(req.headers.origin).host !== req.headers.host) {
+              return json(res, 403, { error: 'cross-origin human review writes are not allowed' })
+            }
+          } catch { return json(res, 403, { error: 'invalid origin' }) }
+        }
+        let input = null
+        try { input = JSON.parse(await readBody(req) || '{}') } catch { return json(res, 400, { error: 'invalid JSON body' }) }
+        const taskId = typeof input?.taskId === 'string' ? input.taskId.trim() : ''
+        const findingId = typeof input?.findingId === 'string' ? input.findingId.trim() : ''
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(taskId) || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(findingId)) {
+          return json(res, 400, { error: 'valid taskId and findingId are required' })
+        }
+        if (input?.status !== undefined && !isValidHumanReviewStatus(input.status)) {
+          return json(res, 400, { error: 'invalid human review status' })
+        }
+        if (input?.note !== undefined && typeof input.note !== 'string') {
+          return json(res, 400, { error: 'note must be a string' })
+        }
+        if (input?.status === undefined && input?.note === undefined) {
+          return json(res, 400, { error: 'status or note is required' })
+        }
+        return json(res, 200, await setFindingHumanReview(storage, {
+          taskId,
+          findingId,
+          status: input.status,
+          note: input.note,
+          logger,
+        }))
+      }
+
+      if (suffix === '/api/archive/toggle') {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!/^application\/json\b/i.test(req.headers?.['content-type'] ?? '')) {
+          return json(res, 415, { error: 'content-type must be application/json' })
+        }
+        if (req.headers?.origin) {
+          try {
+            if (new URL(req.headers.origin).host !== req.headers.host) {
+              return json(res, 403, { error: 'cross-origin archive writes are not allowed' })
+            }
+          } catch { return json(res, 403, { error: 'invalid origin' }) }
+        }
+        let input = null
+        try { input = JSON.parse(await readBody(req) || '{}') } catch { return json(res, 400, { error: 'invalid JSON body' }) }
+        const taskId = typeof input?.taskId === 'string' ? input.taskId.trim() : ''
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(taskId)) {
+          return json(res, 400, { error: 'valid taskId is required' })
+        }
+        if (typeof input?.archived !== 'boolean') {
+          return json(res, 400, { error: 'archived must be a boolean' })
+        }
+        return json(res, 200, await setTaskArchived(storage, {
+          taskId,
+          archived: input.archived,
+          logger,
+        }))
+      }
+
+      if (suffix === '/api/archive/import') {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (req.headers?.origin) {
+          try {
+            if (new URL(req.headers.origin).host !== req.headers.host) {
+              return json(res, 403, { error: 'cross-origin archive import is not allowed' })
+            }
+          } catch { return json(res, 403, { error: 'invalid origin' }) }
+        }
+        const readOnly = url.searchParams.get('readOnly') !== '0'
+        const conflict = url.searchParams.get('conflict') === 'reject' ? 'reject' : 'rename'
+        let zipBuffer
+        try {
+          zipBuffer = await readRawBody(req, 256 * 1024 * 1024)
+        } catch (error) {
+          return json(res, 413, { error: String(error?.message ?? error) })
+        }
+        const imported = await importTaskArchive({ zipBuffer, storage, readOnly, conflict })
+        return json(res, 200, imported)
+      }
+
+      if (suffix === '/api/storage-empty-trash' || suffix === '/api/storage-clear-cache' || suffix === '/api/storage-migrate-root') {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!/^application\/json\b/i.test(req.headers?.['content-type'] ?? '')) {
+          return json(res, 415, { error: 'content-type must be application/json' })
+        }
+        if (req.headers?.origin) {
+          try {
+            if (new URL(req.headers.origin).host !== req.headers.host) {
+              return json(res, 403, { error: 'cross-origin storage writes are not allowed' })
+            }
+          } catch { return json(res, 403, { error: 'invalid origin' }) }
+        }
+        let input = null
+        try { input = JSON.parse(await readBody(req) || '{}') } catch { return json(res, 400, { error: 'invalid JSON body' }) }
+        const index = input?.index
+        if (!Number.isInteger(index) || index < 0) return json(res, 400, { error: '请选择已保存的目录' })
+        const currentSettings = await storage.get()
+        const root = currentSettings.storageRoots[index]
+        if (!root || root !== input.expectedRoot ||
+            (suffix === '/api/storage-migrate-root' && input.expectedTarget !== currentSettings.storageDir)) {
+          return json(res, 409, { error: '目录列表已变更，请刷新控制台并重新确认目录' })
+        }
+
+        if (suffix === '/api/storage-empty-trash') {
+          try {
+            return json(res, 200, await emptyTrash(root))
+          } catch (error) {
+            return json(res, 400, { error: String(error?.message ?? error) })
+          }
+        }
+        if (suffix === '/api/storage-clear-cache') {
+          try {
+            const active = new Set(activeTaskIds())
+            for (const id of await listTaskIds(root)) {
+              const dir = path.join(root, 'tasks', id)
+              const lock = await readJson(path.join(dir, 'owner.lock'), null)
+              const state = await readJson(path.join(dir, 'state.json'), null)
+              if (active.has(id) || (lock && isTaskOwnerAlive(lock, id)) || state?.status === 'running') {
+                return json(res, 409, { error: '该目录仍有任务在运行或被占用，请停止后再清理缓存' })
+              }
+            }
+            return json(res, 200, await clearStorageCache(root))
+          } catch (error) {
+            return json(res, 400, { error: String(error?.message ?? error) })
+          }
+        }
+        // /api/storage-migrate-root
+        try {
+          const result = await migrateStorageRoot({
+            sourceRoot: root,
+            targetRoot: currentSettings.storageDir,
+            activeTaskIds: new Set(activeTaskIds()),
+            isTaskLocked: async (taskDir, taskId) => {
+              const lock = await readJson(path.join(taskDir, 'owner.lock'), null)
+              if (lock && isTaskOwnerAlive(lock, taskId)) return true
+              const state = await readJson(path.join(taskDir, 'state.json'), null)
+              if (state?.status === 'running' && (!state.owner || isTaskOwnerAlive(state.owner, taskId))) return true
+              return false
+            },
+            removeSourceTrash: input?.removeSourceTrash !== false,
+          })
+          let updatedSettings = currentSettings
+          let unregistered = false
+          if (result.sourceEmpty) {
+            updatedSettings = await storage.removeStorageRoot(root)
+            unregistered = true
+          }
+          return json(res, 200, { ...result, unregistered, settings: updatedSettings })
+        } catch (error) {
+          return json(res, 400, { error: String(error?.message ?? error) })
+        }
+      }
+
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return json(res, 405, { error: 'method not allowed' })
       }
       if (suffix === '/api/tasks') {
-        return json(res, 200, { tasks: await taskSummaries(storage) })
+        return json(res, 200, { tasks: await taskSummaries(storage, resolveMainSessionId, legacySessions) })
       }
       if (suffix === '/api/storage-usage') {
         if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
@@ -301,10 +517,105 @@ export function createVulfinderHttpHandler({ dir, logger = null, presets = null,
       if (suffix === '/api/state') {
         const taskId = String(url.searchParams.get('taskId') ?? '').trim()
         if (!taskId) return json(res, 400, { error: 'taskId is required' })
-        return json(res, 200, await readTask(taskId, (store, service) => ({
-          ...(service ? service.dashboard() : dashboardFromState(projectPersistedState(store.state, taskId))),
-          artifactDir: store.dir,
-        })))
+        return json(res, 200, await readTask(taskId, async (store, service) => {
+          const rawState = service ? service.store.state : store.state
+          const view = service
+            ? service.dashboard()
+            : dashboardFromState(projectPersistedState(store.state, taskId))
+          if (!view.mainSessionId && typeof resolveMainSessionId === 'function') {
+            try {
+              const resolved = await resolveMainSessionId(rawState)
+              if (resolved) view.mainSessionId = resolved
+            } catch {
+              // Best-effort historical lineage lookup; never block /api/state.
+            }
+          }
+          return {
+            ...view,
+            artifactDir: store.dir,
+          }
+        }))
+      }
+      if (suffix === '/api/costs') {
+        const taskId = String(url.searchParams.get('taskId') ?? '').trim()
+        if (!taskId) return json(res, 400, { error: 'taskId is required' })
+        return json(res, 200, await readTask(taskId, async (store, service) => {
+          const rawState = service ? service.store.state : projectPersistedState(store.state, taskId)
+          const report = typeof resolveTaskCosts === 'function'
+            ? await resolveTaskCosts(rawState)
+            : await buildTaskCostReport({ state: rawState, resolveMainSessionId })
+          if ((!report?.meterAvailable || (report?.totals?.cost ?? 0) === 0) && rawState?.archiveMeta?.costSnapshot) {
+            return { ...rawState.archiveMeta.costSnapshot, taskId: rawState.taskId }
+          }
+          return report
+        }))
+      }
+      if (suffix === '/api/timeline') {
+        const taskId = String(url.searchParams.get('taskId') ?? '').trim()
+        if (!taskId) return json(res, 400, { error: 'taskId is required' })
+        return json(res, 200, await readTask(taskId, async (store, service) => {
+          const rawState = service ? service.store.state : projectPersistedState(store.state, taskId)
+          const events = await store.readEvents()
+          let costReport = null
+          try {
+            const liveCost = typeof resolveTaskCosts === 'function'
+              ? await resolveTaskCosts(rawState)
+              : await buildTaskCostReport({ state: rawState, resolveMainSessionId })
+            costReport = ((!liveCost?.meterAvailable || (liveCost?.totals?.cost ?? 0) === 0) && rawState?.archiveMeta?.costSnapshot)
+              ? rawState.archiveMeta.costSnapshot
+              : liveCost
+          } catch {
+            costReport = rawState?.archiveMeta?.costSnapshot ?? null
+          }
+          return buildTaskTimeline({ state: rawState, events, costReport })
+        }))
+      }
+      if (suffix === '/api/archive/check') {
+        const taskId = String(url.searchParams.get('taskId') ?? '').trim()
+        if (!taskId) return json(res, 400, { error: 'taskId is required' })
+        const mode = url.searchParams.get('mode') === 'reports' ? 'reports' : 'full'
+        return json(res, 200, await readTask(taskId, async (store, service) => {
+          return checkTaskIntegrity(store, {
+            mode,
+            isLiveRunning: Boolean(service?.doing),
+          })
+        }))
+      }
+      if (suffix === '/api/archive/export') {
+        const taskId = String(url.searchParams.get('taskId') ?? '').trim()
+        if (!taskId) return json(res, 400, { error: 'taskId is required' })
+        const mode = url.searchParams.get('mode') === 'reports' ? 'reports' : 'full'
+        const safeName = `${taskId.replace(/[^a-zA-Z0-9._-]+/g, '_')}-${mode}.zip`
+        await readTask(taskId, async (store, service) => {
+          const rawState = service ? service.store.state : projectPersistedState(store.state, taskId)
+          let costReport = null
+          try {
+            const liveCost = typeof resolveTaskCosts === 'function'
+              ? await resolveTaskCosts(rawState)
+              : await buildTaskCostReport({ state: rawState, resolveMainSessionId })
+            costReport = ((!liveCost?.meterAvailable || (liveCost?.totals?.cost ?? 0) === 0) && rawState?.archiveMeta?.costSnapshot)
+              ? rawState.archiveMeta.costSnapshot
+              : liveCost
+          } catch {
+            costReport = rawState?.archiveMeta?.costSnapshot ?? null
+          }
+          res.statusCode = 200
+          res.setHeader('content-type', 'application/zip')
+          res.setHeader('content-disposition', `attachment; filename="${safeName}"`)
+          res.setHeader('cache-control', 'no-store')
+          res.setHeader('x-content-type-options', 'nosniff')
+          if (req.method === 'HEAD') {
+            res.end()
+            return
+          }
+          await exportTaskArchiveStream(store, res, {
+            mode,
+            costReport,
+            isLiveRunning: Boolean(service?.doing),
+          })
+          res.end()
+        })
+        return
       }
       if (suffix === '/api/report') {
         const taskId = String(url.searchParams.get('taskId') ?? '').trim()
@@ -357,7 +668,7 @@ function projectPersistedState(state, taskId) {
   }
 }
 
-async function taskSummaries(storage) {
+async function taskSummaries(storage, resolveMainSessionId, legacySessions) {
   const active = new Set(activeTaskIds())
   const tasks = []
   const seen = new Set()
@@ -383,10 +694,27 @@ async function taskSummaries(storage) {
       if (!meta) continue
       let status = meta.status
       let reason = meta.reason ?? null
+      let mainSessionId = meta.mainSessionId ?? null
+      const stateFile = path.join(root, 'tasks', taskId, 'state.json')
+      const cached = legacySessions.get(stateFile)
+      const cacheHit = !fromLive && cached && cached.updatedAt === meta.updatedAt
+        && (cached.sessionId || Date.now() - cached.checkedAt < 30_000)
+      if (!mainSessionId && cacheHit) mainSessionId = cached.sessionId
+      let persisted = null
+      if (!mainSessionId && !cacheHit && (!Object.hasOwn(meta, 'mainSessionId') || resolveMainSessionId)) {
+        try {
+          persisted = fromLive ? meta : await readJson(stateFile, null)
+          mainSessionId = persisted?.mainSessionId || await resolveMainSessionId?.(persisted) || null
+          if (!fromLive) {
+            if (legacySessions.size >= 1000) legacySessions.delete(legacySessions.keys().next().value)
+            legacySessions.set(stateFile, { updatedAt: meta.updatedAt, sessionId: mainSessionId, checkedAt: Date.now() })
+          }
+        } catch { /* A missing session or damaged snapshot must not hide other tasks. */ }
+      }
       if (!fromLive && status === 'running') {
         const owner = meta.owner !== undefined
           ? meta.owner
-          : (await readJson(path.join(root, 'tasks', taskId, 'state.json'), null))?.owner ?? null
+          : (persisted ?? await readJson(stateFile, null))?.owner ?? null
         if (owner && !isTaskOwnerAlive(owner, taskId)) {
           status = 'paused'
           reason = reason || 'recovered_stale_owner'
@@ -400,7 +728,10 @@ async function taskSummaries(storage) {
         reason,
         goal: meta.goal,
         goalMet: Boolean(meta.goalMet),
+        mainSessionId,
         active: active.has(taskId),
+        archived: Boolean(meta.archived),
+        archivedAt: meta.archivedAt ?? null,
         updatedAt: meta.updatedAt,
         artifactDir: path.join(root, 'tasks', taskId),
       })
@@ -426,6 +757,9 @@ async function controlTask(storage, taskId, logger, kind, { hint = null, resolve
           if (execEnv?.runtime) service.runtime = execEnv.runtime
           else if (execEnv?.gateway) service.gateway = execEnv.gateway
           if (execEnv?.mainAgent) service.mainAgent = execEnv.mainAgent
+          if (execEnv?.originalMainSessionId && !service.store.state.mainSessionId) {
+            await service.store.patchTask({ mainSessionId: execEnv.originalMainSessionId }).catch(() => {})
+          }
         }
       }
       if (!service.runtime && !service.gateway) {
@@ -452,6 +786,9 @@ async function controlTask(storage, taskId, logger, kind, { hint = null, resolve
     if (service.ownedElsewhere) {
       await service.close()
       throw Object.assign(new Error('任务由其他进程运行，无法在当前控制台恢复'), { statusCode: 409 })
+    }
+    if (execEnv.originalMainSessionId && !service.store.state.mainSessionId) {
+      await service.store.patchTask({ mainSessionId: execEnv.originalMainSessionId }).catch(() => {})
     }
     execEnv.trackService?.(service)
     return service.resume({ hint })
@@ -480,6 +817,9 @@ async function controlTask(storage, taskId, logger, kind, { hint = null, resolve
         throw Object.assign(new Error(`任务当前状态为 ${service.store.state.status}，无法暂停`), { statusCode: 409 })
       }
       return await service.pause()
+    }
+    if (kind === 'cancel') {
+      service.assertNotArchived('终止任务')
     }
     return kind === 'delete' ? await service.deleteTask() : await service.terminate()
   } finally { if (attached) await service.close() }
@@ -589,6 +929,55 @@ async function verifyFinding({ taskId, findingId }) {
   return service.enqueueVerifier({ findingId })
 }
 
+async function setFindingHumanVerified(storage, { taskId, findingId, verified, logger }) {
+  return setFindingHumanReview(storage, {
+    taskId,
+    findingId,
+    status: verified ? 'confirmed' : 'pending',
+    logger,
+  })
+}
+
+async function setFindingHumanReview(storage, { taskId, findingId, status, note, logger }) {
+  let service
+  let attached = false
+  try {
+    try { service = resolveService(taskId) } catch {
+      let root
+      try { root = await storage.findTaskRoot(taskId) }
+      catch (error) { throw Object.assign(error, { statusCode: /task not found/.test(error.message) ? 404 : 409 }) }
+      service = await VulfinderService.attach({ dir: root, taskId, controlOnly: true, logger })
+      attached = true
+    }
+    if (service.ownedElsewhere) {
+      throw Object.assign(new Error('任务由其他进程运行，无法在当前控制台更新人工审核状态'), { statusCode: 409 })
+    }
+    return await service.setFindingHumanReview(findingId, { status, note })
+  } finally {
+    if (attached) await service.close()
+  }
+}
+
+async function setTaskArchived(storage, { taskId, archived, logger }) {
+  let service
+  let attached = false
+  try {
+    try { service = resolveService(taskId) } catch {
+      let root
+      try { root = await storage.findTaskRoot(taskId) }
+      catch (error) { throw Object.assign(error, { statusCode: /task not found/.test(error.message) ? 404 : 409 }) }
+      service = await VulfinderService.attach({ dir: root, taskId, controlOnly: true, logger })
+      attached = true
+    }
+    if (service.ownedElsewhere) {
+      throw Object.assign(new Error('任务由其他进程运行，无法更改归档状态'), { statusCode: 409 })
+    }
+    return await service.setArchived(archived)
+  } finally {
+    if (attached) await service.close()
+  }
+}
+
 async function configureRoleModels(storage, { taskId, roleModels, saveDefault, logger }) {
   let service
   let attached = false
@@ -648,12 +1037,17 @@ function json(res, status, value) {
 }
 
 async function readBody(req, limit = 64 * 1024) {
+  return (await readRawBody(req, limit)).toString('utf8')
+}
+
+async function readRawBody(req, limit = 64 * 1024) {
   let size = 0
   const chunks = []
   for await (const chunk of req) {
-    size += chunk.length
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
     if (size > limit) throw new Error('request body is too large')
-    chunks.push(chunk)
+    chunks.push(buf)
   }
-  return Buffer.concat(chunks).toString('utf8')
+  return Buffer.concat(chunks)
 }

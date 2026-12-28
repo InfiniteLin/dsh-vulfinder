@@ -14,6 +14,12 @@ export async function runPlannerAgent({ service, signal }) {
   throwIfAborted(signal)
   if (store.state.status !== 'running') return { stopped: true }
   const before = new Set(Object.keys(store.state.intents))
+  const openBefore = new Set(
+    Object.values(store.state.intents)
+      .filter((intent) => ['pending', 'running'].includes(intent.status))
+      .map((intent) => intent.id),
+  )
+  const hintsBefore = store.state.hints.length
   const response = typeof service.runPlannerSessionRound === 'function'
     ? await service.runPlannerSessionRound({
         buildInitialPrompt: () => plannerAgentPrompt(store.state),
@@ -27,7 +33,7 @@ export async function runPlannerAgent({ service, signal }) {
       })
     : await service.runAgent('planner', { prompt: await plannerAgentPrompt(store.state), signal })
   if (response?.skipped) return response
-  return finishPlannerRound({ service, before, lastText: response?.text ?? '' })
+  return finishPlannerRound({ service, before, openBefore, hintsBefore, lastText: response?.text ?? '' })
 }
 
 export class PlannerProtocolError extends Error {
@@ -49,6 +55,12 @@ export async function runPlannerTurn({ service, signal }) {
   const runtime = new ToolRuntime({ store, service, role: 'planner', signal })
   const system = await loadPrompt('planner')
   const before = new Set(Object.keys(store.state.intents))
+  const openBefore = new Set(
+    Object.values(store.state.intents)
+      .filter((intent) => ['pending', 'running'].includes(intent.status))
+      .map((intent) => intent.id),
+  )
+  const hintsBefore = store.state.hints.length
   const messages = [
     { role: 'system', content: system },
     { role: 'user', content: plannerContext(store.state) },
@@ -85,10 +97,10 @@ export async function runPlannerTurn({ service, signal }) {
     if (store.state.goalMet) break
   }
 
-  return finishPlannerRound({ service, before, lastText })
+  return finishPlannerRound({ service, before, openBefore, hintsBefore, lastText })
 }
 
-async function finishPlannerRound({ service, before, lastText }) {
+async function finishPlannerRound({ service, before, openBefore = null, hintsBefore = null, lastText }) {
   const store = service.store
   await store.append({ type: 'stats_added', payload: { patch: { plannerRounds: (store.state.stats.plannerRounds ?? 0) + 1 } } })
   const trimmed = String(lastText ?? '').trim()
@@ -103,7 +115,11 @@ async function finishPlannerRound({ service, before, lastText }) {
   const open = Object.values(state.intents).filter((intent) => ['pending', 'running'].includes(intent.status))
   const verifying = (service.verifierJobs?.size ?? 0) > 0 || (service.verifierQueue?.length ?? 0) > 0
   const building = Boolean(service.builderJob) || state.environment?.status === 'building'
-  if (added === 0 && pending.length === 0 && open.length === 0 && !verifying && !building) {
+  const settledDuringRound = openBefore
+    ? [...openBefore].some((id) => ['done', 'failed'].includes(state.intents[id]?.status))
+    : false
+  const newHintDuringRound = typeof hintsBefore === 'number' && state.hints.length > hintsBefore
+  if (added === 0 && pending.length === 0 && open.length === 0 && !verifying && !building && !settledDuringRound && !newHintDuringRound) {
     throw new PlannerProtocolError(
       `planner returned no intents while the goal is open (planning text: ${truncate(lastText, 300) || '<empty>'})`,
     )

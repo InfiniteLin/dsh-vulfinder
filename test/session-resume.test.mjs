@@ -438,6 +438,7 @@ test('pause -> resume directly reuses original Planner session and unfinished Wo
           }, { agent })
           await new Promise((resolve) => {
             releaseSlowWorker = resolve
+            if (signal.aborted) return resolve()
             signal.addEventListener('abort', resolve, { once: true })
           })
           return 'interrupted by pause'
@@ -586,6 +587,7 @@ test('host crash / restart recovery projects stale running task as paused and HT
         }
         await new Promise((resolve) => {
           releaseBeforeCrash = resolve
+          if (signal.aborted) return resolve()
           signal.addEventListener('abort', resolve, { once: true })
         })
         return 'aborted'
@@ -744,6 +746,7 @@ test('mid-turn Round 1 error + model switch, cancel -> resume unfinished Workers
         workerEnteredOnce = true
         await new Promise((resolve) => {
           releaseWorker = resolve
+          if (signal.aborted) return resolve()
           signal.addEventListener('abort', resolve, { once: true })
         })
         return 'cancelled'

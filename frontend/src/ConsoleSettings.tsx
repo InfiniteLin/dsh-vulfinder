@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Cpu, FolderOpen, Layers3, Settings2, ShieldCheck, SlidersHorizontal, SquareActivity, X } from "lucide-react";
+import { Archive, Cpu, FolderOpen, Layers3, PanelTop, Settings2, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
+import { PlacementSettingsPanel } from "./PlacementSettingsPanel";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { WorkerSettingsPanel } from "./WorkerSettingsPanel";
 import { RoleModelSettingsPanel } from "./RoleModelSettingsPanel";
@@ -9,26 +10,36 @@ import { TaskDataPanel } from "./TaskDataPanel";
 import type { DataSource, Snapshot } from "./types";
 
 const tabs = [
+  { key: "display", label: "显示", Icon: PanelTop },
   { key: "storage", label: "存储", Icon: FolderOpen },
   { key: "workers", label: "并发", Icon: Layers3 },
   { key: "models", label: "模型", Icon: Cpu },
   { key: "verify", label: "复核", Icon: ShieldCheck },
   { key: "policy", label: "策略", Icon: SlidersHorizontal },
-  { key: "task", label: "任务", Icon: SquareActivity },
+  { key: "task", label: "归档", Icon: Archive },
 ] as const;
 
-export function ConsoleSettings({ id, source, taskId, task, onSaved, onClose }: {
+export type SettingsTabKey = (typeof tabs)[number]["key"];
+
+export function ConsoleSettings({ id, source, taskId, task, initialTab = "display", onImported, onSaved, onClose }: {
   id: string;
   source: DataSource;
   taskId: string;
   task: Snapshot | null;
+  initialTab?: SettingsTabKey;
+  onImported?: (taskId: string) => void;
   onSaved: () => void;
   onClose: () => void;
 }) {
-  const [selected, setSelected] = useState(0);
+  const initialIndex = Math.max(0, tabs.findIndex((t) => t.key === initialTab));
+  const [selected, setSelected] = useState(initialIndex);
   const tabButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const content = useRef<HTMLDivElement>(null);
-  useEffect(() => { tabButtons.current[0]?.focus(); }, []);
+  useEffect(() => {
+    const idx = tabs.findIndex((t) => t.key === initialTab);
+    if (idx >= 0) setSelected(idx);
+  }, [initialTab]);
+  useEffect(() => { tabButtons.current[selected]?.focus(); }, []);
   useEffect(() => { content.current?.scrollTo(0, 0); }, [selected]);
 
   function navigate(event: React.KeyboardEvent, index: number) {
@@ -47,12 +58,13 @@ export function ConsoleSettings({ id, source, taskId, task, onSaved, onClose }: 
   }
 
   const panels = [
+    <PlacementSettingsPanel source={source} onSaved={onSaved} />,
     <StorageSettingsPanel source={source} artifactDir={task?.artifactDir} onSaved={onSaved} />,
     <WorkerSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
     <RoleModelSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
     <VerifyThresholdSettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
     <RuntimePolicySettingsPanel key={taskId} source={source} taskId={taskId} task={task} onSaved={onSaved} />,
-    tabs[selected].key === "task" && <TaskDataPanel key={taskId} task={task} />,
+    tabs[selected].key === "task" && <TaskDataPanel key={taskId} source={source} task={task} onSaved={onSaved} onImported={onImported} />,
   ];
 
   return (

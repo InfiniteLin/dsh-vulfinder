@@ -7,6 +7,7 @@ import { VulfinderService } from './service.mjs'
 import { DshSubagentRuntime } from './subagent.mjs'
 import { isPlainObject } from './util.mjs'
 import { storageSettingsFor } from './storage-settings.mjs'
+import { buildTaskCostReport } from './task-costs.mjs'
 
 const PLUGIN_DIR = '.vulfinder'
 
@@ -257,6 +258,8 @@ export async function apply(ctx, config = {}) {
   // standalone model loop remains available there.
   let subagents = null
   let agents = null
+  let sessions = null
+  let sessionQuery = null
   let agentPresetsRegistry = null
   let llmService = null
   let defaultModelService = null
@@ -264,6 +267,14 @@ export async function apply(ctx, config = {}) {
     ctx.inject(['agents'], (agentCtx) => {
       agents = agentCtx?.agents ?? null
       return () => { agents = null }
+    })
+    ctx.inject(['sessions'], (sessionsCtx) => {
+      sessions = sessionsCtx?.sessions ?? null
+      return () => { sessions = null }
+    })
+    ctx.inject(['sessionQuery'], (queryCtx) => {
+      sessionQuery = queryCtx?.sessionQuery ?? null
+      return () => { sessionQuery = null }
     })
     ctx.inject(['subagents'], (subagentsCtx) => {
       subagents = subagentsCtx?.subagents ?? null
@@ -283,6 +294,8 @@ export async function apply(ctx, config = {}) {
     })
   } else {
     if (ctx.subagents?.startActivation) subagents = ctx.subagents
+    if (ctx.sessions?.get) sessions = ctx.sessions
+    if (ctx.sessionQuery) sessionQuery = ctx.sessionQuery
     if (ctx.llm?.listProviders) llmService = ctx.llm
     if (ctx.agentDefaultModel?.currentSelection) defaultModelService = ctx.agentDefaultModel
   }
@@ -366,11 +379,138 @@ export async function apply(ctx, config = {}) {
     logger?.warn?.('[vulfinder] subagents service unavailable; using the standalone model loop')
   }
 
+  const resolvedMainSessions = new Map()
+  const collectCandidateSessionIds = (taskState) => {
+    const out = []
+    const add = (value) => {
+      if (typeof value === 'string' && value.trim() && !out.includes(value.trim())) {
+        out.push(value.trim())
+      }
+    }
+    add(taskState?.plannerSessionId)
+    add(taskState?.plannerSessionMeta?.sessionId)
+    for (const intent of Object.values(taskState?.intents ?? {})) {
+      add(intent?.workerSessionId)
+    }
+    return out
+  }
+
+  const rootFromTrace = (trace) => {
+    if (!trace || typeof trace !== 'object') return null
+    if (trace.complete && typeof trace.root?.header?.id === 'string' && trace.root.header.id) {
+      return trace.root.header.id
+    }
+    if (Array.isArray(trace.ancestors) && trace.ancestors.length > 0) {
+      for (let i = trace.ancestors.length - 1; i >= 0; i -= 1) {
+        const hdr = trace.ancestors[i]?.header
+        if (hdr?.id && hdr.origin !== 'subagent') return hdr.id
+      }
+      const outermost = trace.ancestors.at(-1)?.header
+      if (outermost?.delegationDepth === 1 && typeof outermost.parentSession === 'string' && outermost.parentSession) {
+        return outermost.parentSession
+      }
+      if (typeof trace.unresolvedParentId === 'string' && trace.unresolvedParentId && outermost?.delegationDepth === 1) {
+        return trace.unresolvedParentId
+      }
+    }
+    const targetHdr = trace.target?.header
+    if (targetHdr?.id && targetHdr.origin !== 'subagent') return targetHdr.id
+    if (targetHdr?.delegationDepth === 1 && typeof targetHdr.parentSession === 'string' && targetHdr.parentSession) {
+      return targetHdr.parentSession
+    }
+    return null
+  }
+
+  const traceLiveMainSession = (startId) => {
+    const seen = new Set()
+    let currentId = startId
+    while (currentId && !seen.has(currentId)) {
+      seen.add(currentId)
+      const liveSession = sessions?.get?.(currentId) ?? agents?.get?.(currentId)?.session ?? null
+      const hdr = liveSession?.header
+      if (!hdr) break
+      if (hdr.origin !== 'subagent') return hdr.id ?? currentId
+      if (hdr.delegationDepth === 1 && typeof hdr.parentSession === 'string' && hdr.parentSession) {
+        return hdr.parentSession
+      }
+      currentId = typeof hdr.parentSession === 'string' ? hdr.parentSession : null
+    }
+    return null
+  }
+
+  const resolveTaskMainSessionId = async (taskState = null) => {
+    if (!taskState || typeof taskState !== 'object') return null
+    const direct = typeof taskState.mainSessionId === 'string' && taskState.mainSessionId.trim()
+      ? taskState.mainSessionId.trim()
+      : null
+    if (direct) return direct
+
+    const taskId = typeof taskState.taskId === 'string' ? taskState.taskId : ''
+    const candidates = collectCandidateSessionIds(taskState)
+    const fingerprint = `${taskId}:${candidates.join(',')}`
+    const cached = taskId ? resolvedMainSessions.get(taskId) : null
+    if (cached) {
+      if (cached.mainSessionId) return cached.mainSessionId
+      if (cached.fingerprint === fingerprint && Date.now() - cached.checkedAt < 30_000) return null
+    }
+
+    let resolved = null
+    for (const candidateId of candidates) {
+      resolved = traceLiveMainSession(candidateId)
+      if (resolved) break
+    }
+    if (!resolved && typeof sessionQuery?.traceSession === 'function') {
+      for (const candidateId of candidates) {
+        try {
+          const trace = await sessionQuery.traceSession(candidateId)
+          resolved = rootFromTrace(trace)
+          if (resolved) break
+        } catch {
+          // Candidate session file may have been pruned; try next candidate.
+        }
+      }
+    }
+    if (!resolved && candidates.length === 0 && taskId && typeof sessionQuery?.searchSessions === 'function') {
+      try {
+        const page = await sessionQuery.searchSessions({ query: taskId, limit: 5 })
+        for (const hit of page?.items ?? []) {
+          const hitId = hit?.header?.id
+          if (!hitId) continue
+          if (hit.header.origin !== 'subagent') {
+            resolved = hitId
+            break
+          }
+          if (hit.header.delegationDepth === 1 && hit.header.parentSession) {
+            resolved = hit.header.parentSession
+            break
+          }
+          if (typeof sessionQuery.traceSession === 'function') {
+            const trace = await sessionQuery.traceSession(hitId).catch(() => null)
+            resolved = rootFromTrace(trace)
+            if (resolved) break
+          }
+        }
+      } catch {
+        // Optional search index may be unavailable on minimal test hosts.
+      }
+    }
+
+    if (taskId) {
+      resolvedMainSessions.set(taskId, {
+        mainSessionId: resolved,
+        fingerprint,
+        checkedAt: Date.now(),
+      })
+    }
+    return resolved
+  }
+
   const httpManagedServices = new Set()
   const resolveExecution = async (taskState = null) => {
     let liveMain = null
-    if (taskState?.mainSessionId && typeof agents?.get === 'function') {
-      liveMain = agents.get(taskState.mainSessionId) ?? null
+    const targetMainId = await resolveTaskMainSessionId(taskState)
+    if (targetMainId && typeof agents?.get === 'function') {
+      liveMain = agents.get(targetMainId) ?? null
     }
     if (!liveMain && typeof agents?.list === 'function') {
       const all = agents.list() ?? []
@@ -384,12 +524,27 @@ export async function apply(ctx, config = {}) {
     }
     const runtime = liveMain ? makeRuntime(liveMain) : null
     if (runtime) {
-      return { runtime, gateway: null, mainAgent: liveMain, trackService: (svc) => httpManagedServices.add(svc) }
+      return { runtime, gateway: null, mainAgent: liveMain, originalMainSessionId: targetMainId, trackService: (svc) => httpManagedServices.add(svc) }
     }
     if (!subagents) {
-      return { runtime: null, gateway: await gatewayFactory(), mainAgent: liveMain, trackService: (svc) => httpManagedServices.add(svc) }
+      return { runtime: null, gateway: await gatewayFactory(), mainAgent: liveMain, originalMainSessionId: targetMainId, trackService: (svc) => httpManagedServices.add(svc) }
     }
     return null
+  }
+
+  const resolveTaskCosts = async (taskState = null) => {
+    const costMeter = typeof ctx.get === 'function' ? (ctx.get('costMeter') ?? null) : null
+    const sessionProjections = typeof ctx.get === 'function' ? (ctx.get('sessionProjections') ?? null) : null
+    const sessionProjectionCache = typeof ctx.get === 'function' ? (ctx.get('sessionProjectionCache') ?? null) : null
+    return await buildTaskCostReport({
+      state: taskState,
+      resolveMainSessionId: resolveTaskMainSessionId,
+      sessionQuery,
+      sessions,
+      sessionProjections,
+      sessionProjectionCache,
+      costMeter,
+    })
   }
 
   let disposeTools = null
@@ -422,6 +577,8 @@ export async function apply(ctx, config = {}) {
           presets: () => agentPresetsRegistry?.list?.(),
           models: listHostModels,
           resolveExecution,
+          resolveMainSessionId: resolveTaskMainSessionId,
+          resolveTaskCosts,
         }),
       })
       return () => {

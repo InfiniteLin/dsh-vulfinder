@@ -63,7 +63,9 @@ export function StorageSettingsPanel({
     }
   };
   const separator = draft.includes("\\") ? "\\" : "/";
-  const preview = draft.trim() ? `${draft.trim().replace(/[\\/]+$/, "")}${separator}tasks${separator}<task-id>` : "—";
+  const trimmedRoot = draft.trim().replace(/[\\/]+$/, "");
+  const preview = trimmedRoot ? `${trimmedRoot}${separator}tasks${separator}<task-id>` : "—";
+  const cachePreview = trimmedRoot ? `${trimmedRoot}${separator}.vulfinder-cache` : "—";
   return (
     <div className="vf-settings-form">
       <div className="vf-settings-section-head"><h3>任务产物保存位置</h3></div>
@@ -82,9 +84,10 @@ export function StorageSettingsPanel({
           </label>
           <dl className="vf-settings-paths">
             <div><dt>新任务目录</dt><dd><code aria-label="新任务保存路径">{preview}</code></dd></div>
+            <div><dt>运行缓存目录（npm / pip / uv / go）</dt><dd><code>{cachePreview}</code></dd></div>
             {artifactDir && <div><dt>当前任务目录</dt><dd><code aria-label="当前任务保存路径">{artifactDir}</code></dd></div>}
           </dl>
-          <p className="vf-settings-hint">保存时检查目录写入权限，变更仅用于新任务。</p>
+          <p className="vf-settings-hint">新任务数据、子进程临时文件（TMP/TEMP）与工具缓存均保存在存储根目录下，不再占用系统盘。</p>
           <div className="vf-settings-actions">
             <button type="button" className="vf-settings-button" disabled={saving || draft === value.defaultDir}
               onClick={() => { setDraft(value.defaultDir); setMessage(""); setError(""); }}>填入默认路径</button>
@@ -108,7 +111,18 @@ export function StorageSettingsPanel({
           {message}
         </p>
       )}
-      {value && !loading && <StorageOverview key={value.storageDir} source={source} value={value} />}
+      {value && !loading && (
+        <StorageOverview
+          key={value.storageDir}
+          source={source}
+          value={value}
+          onSettingsUpdated={(next) => {
+            setValue(next);
+            setDraft(next.storageDir);
+            onSaved();
+          }}
+        />
+      )}
     </div>
   );
 }

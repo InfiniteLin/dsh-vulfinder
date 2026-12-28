@@ -12,11 +12,12 @@ import { runVerifier, runVerifierAgent, verifierAgentPrompt } from './verifier.m
 import { builderAgentPrompt, runBuilder, runBuilderAgent, TERMINAL_ENV_STATUSES } from './builder.mjs'
 import { captureDockerBaseline, cleanupOwnerContainers, composeProjectFor, teardownDockerEnvironment } from './env-docker.mjs'
 import { DshSubagentRuntime } from './subagent.mjs'
-import { BudgetError, runArgv } from './tools/runtime.mjs'
+import { BudgetError, runArgv, taskStorageEnv } from './tools/runtime.mjs'
 import { DEFAULT_WORKER_LIMIT, normalizeWorkerLimit, workerCapacity } from './worker-limits.mjs'
 import { normalizeRoleModels } from './role-models.mjs'
 import { DEFAULT_VERIFY_MIN_SCORE, normalizeVerifyMinScore, triageFinding } from './verify-threshold.mjs'
 import { normalizeRuntimePolicy } from './runtime-policy.mjs'
+import { buildHumanReviewPatch, normalizeHumanReview } from './human-review.mjs'
 import {
   abortError,
   atomicWriteJson,
@@ -132,6 +133,7 @@ export class VulfinderService {
     this.idleResolve = null
     this.stopReason = null
     this.startedAt = null
+    this.budgetWarningEmitted = false
     this.workerLimit = normalizeWorkerLimit(store.state.workerLimit !== undefined ? store.state.workerLimit : this.config.maxWorkers)
     this.workerLimitChanges = Promise.resolve()
     this.workerQueue = []
@@ -468,10 +470,11 @@ export class VulfinderService {
       await this.releaseOwnership()
       return this.status()
     }
-    if (this.mainAgent?.id && this.store.state.mainSessionId !== this.mainAgent.id) {
+    if (this.mainAgent?.id && !this.store.state.mainSessionId) {
       await this.store.patchTask({ mainSessionId: this.mainAgent.id }).catch(() => {})
     }
     this.startedAt = Date.now()
+    this.budgetWarningEmitted = false
     this.stopReason = null
     this.abortController = new AbortController()
     this.idleResolve = null
@@ -859,6 +862,8 @@ export class VulfinderService {
     const job = { intentId, parent, subagents, preset: resolvedPreset, signal, usePlannerSpawn }
     if (this.canStartWorker()) {
       this.startWorkerJob(job)
+      // Wait for the initial status write, not for the job to finish.
+      await this.store.writeChain
       return { queued: false, intentId, activeWorkers: this.workerJobs.size, workerLimit: this.workerLimit, queueDepth: this.workerQueue.length }
     }
     const position = this.insertWorkerQueue(job)
@@ -1483,13 +1488,15 @@ export class VulfinderService {
           return persisted
         }
         const envDir = path.join(this.store.dir, 'env')
-        const runCmd = async ({ argv, cwd = envDir, timeoutMs = 10_000 }) => {
+        const storageProc = taskStorageEnv(this.store)
+        const fallbackCwd = storageProc.tmpDir ?? envDir
+        const runCmd = async ({ argv, cwd = fallbackCwd, timeoutMs = 10_000 }) => {
           if (typeof this.dockerRunner === 'function') {
-            return this.dockerRunner({ argv, cwd, timeoutMs, env: {} })
+            return this.dockerRunner({ argv, cwd, timeoutMs, env: storageProc.env })
           }
-          return runArgv({ argv, cwd, timeoutMs, env: {} })
+          return runArgv({ argv, cwd, timeoutMs, env: storageProc.env, tmpDir: storageProc.tmpDir })
         }
-        const baseline = await captureDockerBaseline({ runCmd })
+        const baseline = await captureDockerBaseline({ runCmd, cwd: fallbackCwd })
         this.dockerBaseline = baseline
         await atomicWriteJson(baselineFile, baseline).catch(() => {})
         return baseline
@@ -1503,16 +1510,19 @@ export class VulfinderService {
     if (!clean || !this.dockerOwners.has(clean)) return
     this.dockerOwners.delete(clean)
     const envDir = path.join(this.store.dir, 'env')
-    const runCmd = async ({ argv, cwd = envDir, timeoutMs = 20_000 }) => {
+    const storageProc = taskStorageEnv(this.store)
+    const fallbackCwd = storageProc.tmpDir ?? envDir
+    const runCmd = async ({ argv, cwd = fallbackCwd, timeoutMs = 20_000 }) => {
       if (typeof this.dockerRunner === 'function') {
-        return this.dockerRunner({ argv, cwd, timeoutMs, env: {} })
+        return this.dockerRunner({ argv, cwd, timeoutMs, env: storageProc.env })
       }
-      return runArgv({ argv, cwd, timeoutMs, env: {} })
+      return runArgv({ argv, cwd, timeoutMs, env: storageProc.env, tmpDir: storageProc.tmpDir })
     }
     await cleanupOwnerContainers({
       taskId: this.store.taskId,
       ownerId: clean,
       runCmd,
+      cwd: fallbackCwd,
       logger: this.logger,
     }).catch(() => {})
   }
@@ -1525,11 +1535,19 @@ export class VulfinderService {
     if (!this.dockerUsed && !this.commandUsed && !envActive && !persistedBaseline) return
     this.dockerOwners.clear()
     const envDir = path.join(this.store.dir, 'env')
-    const runCmd = async ({ argv, cwd = envDir, timeoutMs = 30_000 }) => {
+    const storageProc = taskStorageEnv(this.store)
+    const fallbackCwd = storageProc.tmpDir ?? envDir
+    const runCmd = async ({ argv, cwd = fallbackCwd, timeoutMs = 30_000 }) => {
       if (typeof this.dockerRunner === 'function') {
-        return this.dockerRunner({ argv, cwd, timeoutMs, env: {} })
+        return this.dockerRunner({ argv, cwd, timeoutMs, env: storageProc.env })
       }
-      return runArgv({ argv, cwd, timeoutMs, env: { COMPOSE_PROJECT_NAME: env?.composeProject ?? '' } })
+      return runArgv({
+        argv,
+        cwd,
+        timeoutMs,
+        env: { ...storageProc.env, COMPOSE_PROJECT_NAME: env?.composeProject ?? '' },
+        tmpDir: storageProc.tmpDir,
+      })
     }
     const otherTaskIds = new Set(activeTaskIds().filter((id) => id !== this.store.taskId))
     const otherComposeProjects = new Set([...otherTaskIds].map((id) => composeProjectFor(id)))
@@ -1604,6 +1622,7 @@ export class VulfinderService {
   }
 
   async applyRuntimePolicy(next) {
+    this.assertNotArchived('修改运行策略')
     const acquired = !this.owner
     await this.acquireOwnership()
     try {
@@ -1621,6 +1640,7 @@ export class VulfinderService {
   }
 
   async applyVerifyMinScore(next) {
+    this.assertNotArchived('修改复核阈值')
     const acquired = !this.owner
     await this.acquireOwnership()
     try {
@@ -1637,6 +1657,7 @@ export class VulfinderService {
   }
 
   async applyRoleModels(next) {
+    this.assertNotArchived('修改角色模型')
     const acquired = !this.owner
     await this.acquireOwnership()
     try {
@@ -1653,6 +1674,7 @@ export class VulfinderService {
   }
 
   async applyWorkerLimit(next) {
+    this.assertNotArchived('修改并发上限')
     const acquired = !this.owner
     await this.acquireOwnership()
     try {
@@ -2285,14 +2307,38 @@ export class VulfinderService {
    * budget before the "orphaned intent" protocol error avoids misreporting
    * budget exhaustion as a Planner bug.
    */
+  assertNotArchived(action = '执行该操作') {
+    if (this.store?.state?.archived) {
+      throw Object.assign(
+        new Error(`该任务处于归档只读模式，无法${action}；请先解除归档后再操作。`),
+        { statusCode: 409 },
+      )
+    }
+  }
+
   budgetExhausted() {
     if (
       this.startedAt
       && typeof this.config.maxSeconds === 'number'
       && Number.isFinite(this.config.maxSeconds)
-      && Date.now() - this.startedAt > this.config.maxSeconds * 1000
     ) {
-      return `task exceeded ${this.config.maxSeconds}s wall-clock budget`
+      const elapsedMs = Date.now() - this.startedAt
+      const limitMs = this.config.maxSeconds * 1000
+      if (limitMs > 0 && !this.budgetWarningEmitted && elapsedMs >= limitMs * 0.8 && elapsedMs <= limitMs) {
+        this.budgetWarningEmitted = true
+        void this.store.append({
+          type: 'milestone',
+          payload: {
+            kind: 'budget_warning',
+            elapsedSeconds: Math.floor(elapsedMs / 1000),
+            maxSeconds: this.config.maxSeconds,
+            percent: Math.min(100, Math.round((elapsedMs / limitMs) * 100)),
+          },
+        }).catch(() => {})
+      }
+      if (elapsedMs > limitMs) {
+        return `task exceeded ${this.config.maxSeconds}s wall-clock budget`
+      }
     }
     return null
   }
@@ -2331,6 +2377,7 @@ export class VulfinderService {
   }
 
   async pause() {
+    this.assertNotArchived('暂停任务')
     if (this.ownedElsewhere) throw new Error(`task ${this.store.taskId} is owned by another live process`)
     if (this.store.state.status !== 'running') throw new Error(`cannot pause task in status ${this.store.state.status}`)
     let acquired = false
@@ -2355,11 +2402,14 @@ export class VulfinderService {
     await this.disposeAgents()
     await this.clearWorkerQueue('pause')
     await this.waitForIdle()
+    // Persist final cancellation callbacks before returning the paused state.
+    await this.store.flush()
     if (acquired) await this.releaseOwnership()
     return this.status()
   }
 
   async resume({ hint = null } = {}) {
+    this.assertNotArchived('恢复任务')
     if (this.controlOnly) throw new Error('control-only task handle cannot resume a scheduler')
     if (this.ownedElsewhere) throw new Error(`task ${this.store.taskId} is owned by another live process`)
     if (this.doing) throw new Error('cannot resume task while its scheduler is running; pause it first')
@@ -2456,6 +2506,7 @@ export class VulfinderService {
   }
 
   async cancel() {
+    this.assertNotArchived('终止任务')
     const status = this.store.state.status
     if (FINISHED.has(status)) throw new Error(`task already finished: ${status}`)
     if (this.ownedElsewhere) throw new Error(`task ${this.store.taskId} is owned by another live process`)
@@ -2583,6 +2634,62 @@ export class VulfinderService {
     return this.store.snapshot()
   }
 
+  async setFindingHumanReview(findingId, { status, note } = {}) {
+    this.assertNotArchived('修改人工审核状态')
+    const id = String(findingId ?? '').trim()
+    if (!id || !Object.hasOwn(this.store.state.findings ?? {}, id)) {
+      throw Object.assign(new Error('finding not found'), { statusCode: 404 })
+    }
+    const existing = this.store.state.findings[id]
+    const patch = buildHumanReviewPatch(existing, { status, note })
+    await this.store.append({
+      type: 'finding_updated',
+      payload: {
+        id,
+        patch,
+      },
+    })
+    await this.store.flush()
+    return {
+      taskId: this.store.state.taskId,
+      findingId: id,
+      humanReview: patch.humanReview,
+      humanVerified: patch.humanVerified,
+      humanVerifiedAt: patch.humanVerifiedAt,
+    }
+  }
+
+  async setFindingHumanVerified(findingId, verified) {
+    return this.setFindingHumanReview(findingId, {
+      status: Boolean(verified) ? 'confirmed' : 'pending',
+    })
+  }
+
+  async setArchived(archived) {
+    if (this.ownedElsewhere) throw Object.assign(new Error('任务由其他进程运行，无法更改归档状态'), { statusCode: 409 })
+    const next = Boolean(archived)
+    if (next && (this.doing || this.store.state.status === 'running')) {
+      throw Object.assign(new Error('运行中的任务无法设为归档只读，请先暂停或等待任务结束。'), { statusCode: 409 })
+    }
+    const archivedAt = next ? nowIso() : null
+    const patch = {
+      archived: next,
+      archivedAt,
+      ...(next && !this.store.state.archiveMeta ? { archiveMeta: { source: 'local', archivedAt } } : {}),
+    }
+    await this.store.patchTask(patch)
+    await this.store.append({
+      type: 'milestone',
+      payload: { kind: next ? 'task_archived' : 'task_unarchived' },
+    })
+    await this.store.flush()
+    return {
+      taskId: this.store.state.taskId,
+      archived: next,
+      archivedAt,
+    }
+  }
+
   /**
    * Read-only projection for the sidebar console. It intentionally avoids the
    * full event log: a 2s browser poll must stay small even for a long task.
@@ -2644,7 +2751,11 @@ export function dashboardFromState(state, activeAgents = [], workerLimit = undef
     roleModels: normalizeRoleModels(state.roleModels),
     verifyMinScore: typeof state.verifyMinScore === 'number' ? state.verifyMinScore : DEFAULT_VERIFY_MIN_SCORE,
     runtimePolicy: normalizeRuntimePolicy(state.runtimePolicy),
+    mainSessionId: state.mainSessionId ?? null,
     plannerSessionId: state.plannerSessionId ?? null,
+    archived: Boolean(state.archived),
+    archivedAt: state.archivedAt ?? null,
+    archiveMeta: state.archiveMeta ?? null,
     activeAgents,
     stats: state.stats,
     usage: state.usage,
@@ -2670,19 +2781,27 @@ export function dashboardFromState(state, activeAgents = [], workerLimit = undef
       intentId: fact.intentId ?? null,
       evidenceIds: fact.evidenceIds ?? [],
     })),
-    findings: Object.values(state.findings).map((finding) => ({
-      id: finding.id,
-      title: finding.title,
-      status: finding.status,
-      severity: finding.severity ?? null,
-      rating: finding.rating ?? null,
-      estimate: finding.estimate ?? null,
-      verification: finding.verification ?? { status: 'unverified' },
-      evidenceIds: finding.evidenceIds ?? [],
-      intentId: finding.intentId ?? null,
-      factIds: finding.factIds ?? [],
-      report: reportDescriptor(finding),
-    })),
+    findings: Object.values(state.findings).map((finding) => {
+      const humanReview = normalizeHumanReview(finding)
+      return {
+        id: finding.id,
+        title: finding.title,
+        status: finding.status,
+        severity: finding.severity ?? null,
+        rating: finding.rating ?? null,
+        estimate: finding.estimate ?? null,
+        verification: finding.verification ?? { status: 'unverified' },
+        humanReview,
+        humanVerified: Boolean(finding.humanVerified ?? (humanReview.status === 'confirmed' || humanReview.status === 'fixed' || humanReview.status === 'submitted')),
+        humanVerifiedAt: finding.humanVerifiedAt ?? (humanReview.status === 'confirmed' || humanReview.status === 'fixed' || humanReview.status === 'submitted' ? humanReview.reviewedAt : null),
+        createdAt: finding.createdAt ?? null,
+        updatedAt: finding.updatedAt ?? null,
+        evidenceIds: finding.evidenceIds ?? [],
+        intentId: finding.intentId ?? null,
+        factIds: finding.factIds ?? [],
+        report: reportDescriptor(finding),
+      }
+    }),
     plannerNotes: state.plannerNotes || '',
     lastPlannerSummary: state.lastPlannerSummary || '',
     environment: state.environment ?? { status: 'idle', endpoints: [] },

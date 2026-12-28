@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync } from 'node:fs'
 import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { findingReportSchema, reportDescriptor, reportMarkdownDescription } from '../finding-reports.mjs'
 import { ratingExclusions } from '../finding-rating.mjs'
@@ -241,20 +242,24 @@ function buildHandlers(runtime) {
 
   const runDocker = async ({ argv, cwd = envRoot, timeoutMs = 60_000, env = {}, signal = runtime.signal }) => {
     await ensureDir(cwd)
+    const storageProc = taskStorageEnv(store)
+    const mergedEnv = {
+      ...storageProc.env,
+      COMPOSE_PROJECT_NAME: composeProject,
+      VULFINDER_TASK: store.state?.taskId ?? '',
+      DOCKER_SCAN_SUGGEST: 'false',
+      ...env,
+    }
     if (typeof service?.dockerRunner === 'function') {
-      return service.dockerRunner({ argv, cwd, timeoutMs, env, signal })
+      return service.dockerRunner({ argv, cwd, timeoutMs, env: mergedEnv, signal })
     }
     return runArgv({
       argv,
       cwd,
       signal,
       timeoutMs,
-      env: {
-        COMPOSE_PROJECT_NAME: composeProject,
-        VULFINDER_TASK: store.state?.taskId ?? '',
-        DOCKER_SCAN_SUGGEST: 'false',
-        ...env,
-      },
+      env: mergedEnv,
+      tmpDir: storageProc.tmpDir,
     })
   }
 
@@ -1046,7 +1051,9 @@ function buildHandlers(runtime) {
         const ownerId = runtime.role === 'worker' ? intentId : runtime.role === 'verifier' ? findingId : null
         const { argv, touchedDocker } = injectDockerLabels(args.args, { taskId: store.state.taskId, ownerId })
         const timeoutMs = clampTimeout(args.timeout_ms, service.config.commandTimeoutMs)
+        const storageProc = taskStorageEnv(store)
         const env = {
+          ...storageProc.env,
           VULFINDER_TASK: store.state.taskId,
           VULFINDER_INTENT: String(intentId ?? ''),
           VULFINDER_OWNER: String(ownerId ?? ''),
@@ -1067,6 +1074,7 @@ function buildHandlers(runtime) {
           signal: runtime.signal,
           timeoutMs,
           env,
+          tmpDir: storageProc.tmpDir,
         })
       },
     },
@@ -1265,9 +1273,67 @@ function buildHandlers(runtime) {
   }
 }
 
+/**
+ * Keep child-process temp files and package caches under the active Vulfinder
+ * storage root (instead of the OS system drive / %TEMP% / AppData).
+ */
+export function taskStorageEnv(store) {
+  if (!store?.dir) return { tmpDir: null, cacheRoot: null, env: {} }
+  const taskDir = path.resolve(store.dir)
+  const tmpDir = path.join(taskDir, 'artifacts', 'tmp')
+  const cacheRoot = store.root
+    ? path.join(path.resolve(store.root), '.vulfinder-cache')
+    : path.join(taskDir, 'artifacts', 'cache')
+  mkdirSync(tmpDir, { recursive: true })
+  mkdirSync(cacheRoot, { recursive: true })
+  return {
+    tmpDir,
+    cacheRoot,
+    env: {
+      TMP: tmpDir,
+      TEMP: tmpDir,
+      TMPDIR: tmpDir,
+      XDG_CACHE_HOME: path.join(cacheRoot, 'xdg'),
+      npm_config_cache: path.join(cacheRoot, 'npm'),
+      PIP_CACHE_DIR: path.join(cacheRoot, 'pip'),
+      UV_CACHE_DIR: path.join(cacheRoot, 'uv'),
+      GOCACHE: path.join(cacheRoot, 'go-build'),
+      GOMODCACHE: path.join(cacheRoot, 'go-mod'),
+      PYTHONDONTWRITEBYTECODE: '1',
+    },
+  }
+}
+
+function defaultScratchDir(cwd) {
+  const resolvedCwd = path.resolve(cwd)
+  const resolvedTmp = path.resolve(os.tmpdir())
+  const relToTmp = path.relative(resolvedTmp, resolvedCwd)
+  if (relToTmp === '' || (!relToTmp.startsWith('..') && !path.isAbsolute(relToTmp))) {
+    return path.join(resolvedTmp, 'vulfinder-tmp')
+  }
+  return path.join(path.dirname(resolvedCwd), 'artifacts', 'tmp')
+}
+
+function mergeProcessEnv(baseEnv, overrides) {
+  if (!overrides || typeof overrides !== 'object') return { ...baseEnv }
+  if (process.platform !== 'win32') return { ...baseEnv, ...overrides }
+  const merged = { ...baseEnv }
+  const lowerToKey = new Map()
+  for (const key of Object.keys(merged)) {
+    lowerToKey.set(key.toLowerCase(), key)
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    const existing = lowerToKey.get(key.toLowerCase())
+    if (existing && existing !== key) delete merged[existing]
+    merged[key] = value
+    lowerToKey.set(key.toLowerCase(), key)
+  }
+  return merged
+}
+
 export async function runArgv({ argv, cwd, signal, timeoutMs, env, tmpDir = null }) {
   if (signal?.aborted) throw abortError('run_command aborted')
-  const scratch = tmpDir ?? path.join(path.dirname(cwd), 'artifacts', 'tmp')
+  const scratch = tmpDir ?? defaultScratchDir(cwd)
   mkdirSync(scratch, { recursive: true })
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
   const outPath = path.join(scratch, `cmd-${token}.out`)
@@ -1288,7 +1354,7 @@ export async function runArgv({ argv, cwd, signal, timeoutMs, env, tmpDir = null
     try {
       child = spawn(argv[0], argv.slice(1), {
         cwd,
-        env: { ...process.env, ...env },
+        env: mergeProcessEnv(process.env, env),
         // File descriptors (not pipes) keep stdout capture working in confined
         // runtimes that reject piped child stdio.
         stdio: ['ignore', outFd, errFd],

@@ -9,11 +9,13 @@ import React, {
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
 import { WhaleIcon } from "./WhaleIcon";
 import {
-  Activity,
+  Archive,
+  ArrowUpDown,
   ArrowUpRight,
   Check,
-  ChevronDown,
   ChevronRight,
+  Clock,
+  Coins,
   Compass,
   Crosshair,
   FileCheck2,
@@ -21,7 +23,9 @@ import {
   Layers3,
   List,
   LoaderCircle,
+  Lock,
   Maximize2,
+  MessageSquareText,
   Minus,
   Moon,
   Pause,
@@ -44,13 +48,26 @@ import type {
   Fact,
   GraphNode,
   Finding,
+  HumanReviewStatus,
   Intent,
   ReportKind,
   Snapshot,
+  TaskCostReport,
   TaskSummary,
+  TaskTimelineReport,
 } from "./types";
+import { CostView, formatMoney } from "./CostView";
+import { TimelineView } from "./TimelineView";
+import {
+  getHumanReview,
+  HUMAN_REVIEW_OPTIONS,
+  HUMAN_REVIEW_RANK,
+  HumanReviewBadge,
+  HumanReviewEditor,
+  HumanReviewSummaryBar,
+} from "./HumanReviewPanel";
 import { buildGraph, traceNodes, NODE_WIDTH, NODE_HEIGHT } from "./graph";
-import { ConsoleSettings } from "./ConsoleSettings";
+import { ConsoleSettings, type SettingsTabKey } from "./ConsoleSettings";
 import { TaskSwitcher } from "./TaskSwitcher";
 import { TaskOverview } from "./TaskOverview";
 import { FindingReportPanel, hasSettledVerification } from "./FindingReportPanel";
@@ -89,6 +106,123 @@ const kinds = {
   fact: { text: "事实", icon: FlaskConical },
   finding: { text: "漏洞发现", icon: Shield },
 };
+
+type FindingSortKey =
+  | "cvss-desc"
+  | "cvss-asc"
+  | "human-first"
+  | "verified-first"
+  | "newest"
+  | "default";
+
+type FindingHumanFilter = "all" | HumanReviewStatus;
+
+const FINDINGS_SORT_STORAGE_KEY = "vulfinder:findingsSort";
+const VALID_FINDING_SORTS = new Set<FindingSortKey>([
+  "cvss-desc",
+  "cvss-asc",
+  "human-first",
+  "verified-first",
+  "newest",
+  "default",
+]);
+const LEGACY_SEVERITY_SCORE: Record<string, number> = {
+  critical: 9.5,
+  high: 7.5,
+  medium: 5.0,
+  low: 2.5,
+  info: 0.1,
+};
+const AUTO_VERIFY_RANK: Record<string, number> = {
+  verified: 0,
+  verifying: 1,
+  unverified: 2,
+  inconclusive: 3,
+  rejected: 4,
+  skipped: 5,
+};
+
+function readSavedFindingSort(): FindingSortKey {
+  try {
+    const raw = window.localStorage?.getItem(FINDINGS_SORT_STORAGE_KEY);
+    if (raw && VALID_FINDING_SORTS.has(raw as FindingSortKey)) {
+      return raw as FindingSortKey;
+    }
+  } catch {
+    // Ignore storage read errors in restricted contexts.
+  }
+  return "cvss-desc";
+}
+
+function findingCvssScore(f: Finding): number | null {
+  if (f.rating && "score" in f.rating && typeof f.rating.score === "number") {
+    return f.rating.score;
+  }
+  if (f.rating && "exclusion" in f.rating) return null;
+  if (f.estimate && typeof f.estimate.score === "number") {
+    return f.estimate.score;
+  }
+  if (f.severity && Object.hasOwn(LEGACY_SEVERITY_SCORE, f.severity)) {
+    return LEGACY_SEVERITY_SCORE[f.severity]!;
+  }
+  return null;
+}
+
+function findingTimestamp(f: Finding): number {
+  const raw = f.createdAt ?? f.updatedAt ?? f.verification?.verifiedAt ?? "";
+  const ms = raw ? Date.parse(raw) : NaN;
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function sortFindingsList(
+  list: readonly Finding[],
+  sortKey: FindingSortKey,
+): Finding[] {
+  if (sortKey === "default") return [...list];
+  const indexMap = new Map(list.map((item, idx) => [item.id, idx]));
+  const cmpCvssDesc = (a: Finding, b: Finding) => {
+    const sa = findingCvssScore(a);
+    const sb = findingCvssScore(b);
+    if (sa !== null && sb !== null && sa !== sb) return sb - sa;
+    if (sa !== null && sb === null) return -1;
+    if (sa === null && sb !== null) return 1;
+    // Prefer confirmed CVSS rating over estimate on equal score
+    const ra = a.rating && "score" in a.rating ? 1 : 0;
+    const rb = b.rating && "score" in b.rating ? 1 : 0;
+    if (ra !== rb) return rb - ra;
+    return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+  };
+  return [...list].sort((a, b) => {
+    if (sortKey === "cvss-desc") return cmpCvssDesc(a, b);
+    if (sortKey === "cvss-asc") {
+      const sa = findingCvssScore(a);
+      const sb = findingCvssScore(b);
+      if (sa !== null && sb !== null && sa !== sb) return sa - sb;
+      if (sa !== null && sb === null) return -1;
+      if (sa === null && sb !== null) return 1;
+      return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+    }
+    if (sortKey === "human-first") {
+      const ha = HUMAN_REVIEW_RANK[getHumanReview(a).status] ?? 9;
+      const hb = HUMAN_REVIEW_RANK[getHumanReview(b).status] ?? 9;
+      if (ha !== hb) return ha - hb;
+      return cmpCvssDesc(a, b);
+    }
+    if (sortKey === "verified-first") {
+      const va = AUTO_VERIFY_RANK[a.verification?.status ?? "unverified"] ?? 9;
+      const vb = AUTO_VERIFY_RANK[b.verification?.status ?? "unverified"] ?? 9;
+      if (va !== vb) return va - vb;
+      return cmpCvssDesc(a, b);
+    }
+    if (sortKey === "newest") {
+      const ta = findingTimestamp(a);
+      const tb = findingTimestamp(b);
+      if (ta !== tb) return tb - ta;
+      return (indexMap.get(b.id) ?? 0) - (indexMap.get(a.id) ?? 0);
+    }
+    return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+  });
+}
 const textOf = (v: unknown) =>
   typeof v === "string" ? v : v == null ? "" : JSON.stringify(v, null, 2);
 const short = (id: string) =>
@@ -119,11 +253,23 @@ function Empty({ title, detail }: { title: string; detail: string }) {
   );
 }
 
-function useData(source: DataSource, visible: boolean) {
-  const [tasks, setTasks] = useState<TaskSummary[]>([]);
-  const [taskId, setTaskId] = useState(
+function useData(
+  source: DataSource,
+  visible: boolean,
+  preferredSessionId?: string,
+) {
+  const initialUrlTask = useMemo(
     () => new URLSearchParams(window.location.search).get("taskId") ?? "",
+    [],
   );
+  const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [taskId, setTaskIdState] = useState(initialUrlTask);
+  const manualPick = useRef(Boolean(initialUrlTask));
+  const lastAutoSession = useRef<string | undefined>(undefined);
+  const setTaskId = useCallback((nextId: string) => {
+    manualPick.current = true;
+    setTaskIdState(nextId);
+  }, []);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [taskError, setTaskError] = useState("");
   const [stateError, setStateError] = useState("");
@@ -136,10 +282,19 @@ function useData(source: DataSource, visible: boolean) {
   const forgetTask = (id: string) => {
     removed.current.add(id);
     setTasks(current => current.filter(task => task.taskId !== id));
-    setTaskId(current => current === id ? tasks.find(task => task.taskId !== id)?.taskId ?? "" : current);
+    setTaskIdState(current => current === id ? tasks.find(task => task.taskId !== id)?.taskId ?? "" : current);
     setSnapshot(current => current?.taskId === id ? null : current);
     refresh();
   };
+  useEffect(() => {
+    if (!preferredSessionId || manualPick.current || !tasks.length) return;
+    if (lastAutoSession.current === preferredSessionId) return;
+    const matched = tasks.find((t) => t.mainSessionId === preferredSessionId);
+    if (matched) {
+      lastAutoSession.current = preferredSessionId;
+      setTaskIdState(matched.taskId);
+    }
+  }, [preferredSessionId, tasks]);
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
@@ -151,11 +306,21 @@ function useData(source: DataSource, visible: boolean) {
         if (cancelled) return;
         setTasks(next);
         setListSynced(new Date().toISOString());
-        setTaskId((current) =>
-          next.some((t) => t.taskId === current)
-            ? current
-            : (next[0]?.taskId ?? ""),
-        );
+        setTaskIdState((current) => {
+          const matchedSessionTask = preferredSessionId
+            ? next.find((t) => t.mainSessionId === preferredSessionId)
+            : undefined;
+          if (
+            !manualPick.current &&
+            matchedSessionTask &&
+            lastAutoSession.current !== preferredSessionId
+          ) {
+            lastAutoSession.current = preferredSessionId;
+            return matchedSessionTask.taskId;
+          }
+          if (next.some((t) => t.taskId === current)) return current;
+          return matchedSessionTask?.taskId ?? next[0]?.taskId ?? "";
+        });
         setTaskError("");
         if (!next.length) {
           setSnapshot(null);
@@ -176,7 +341,7 @@ function useData(source: DataSource, visible: boolean) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [source, visible, reload]);
+  }, [source, visible, reload, preferredSessionId]);
   useEffect(() => {
     setSnapshot(current => current?.taskId === taskId ? current : null);
     setLoading(Boolean(taskId));
@@ -187,9 +352,11 @@ function useData(source: DataSource, visible: boolean) {
     let timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
     const run = async () => {
+      let delay = 2000;
       try {
         const next = await source.state(taskId, controller.signal);
         if (cancelled || removed.current.has(taskId)) return;
+        if (next.status === "done" || next.status === "cancelled") delay = 15000;
         setSnapshot(next);
         setSynced(new Date().toISOString());
         setStateError("");
@@ -198,7 +365,7 @@ function useData(source: DataSource, visible: boolean) {
       } finally {
         if (!cancelled) {
           setLoading(false);
-          if (source.kind === "live") timer = setTimeout(run, 2000);
+          if (source.kind === "live") timer = setTimeout(run, delay);
         }
       }
     };
@@ -221,6 +388,7 @@ function useData(source: DataSource, visible: boolean) {
     loading,
     refresh,
     synced,
+    setSnapshot,
     forgetTask,
   };
 }
@@ -581,6 +749,8 @@ function Detail({
   onReport,
   onVerify,
   verifyingId,
+  onSaveHumanReview,
+  humanReviewSavingId,
 }: {
   snapshot: Snapshot;
   nodeId: string;
@@ -589,6 +759,8 @@ function Detail({
   onReport: (id: string, kind?: ReportKind) => void;
   onVerify: (id: string) => void;
   verifyingId: string | null;
+  onSaveHumanReview: (f: Finding, update: { status: HumanReviewStatus; note: string }) => Promise<void>;
+  humanReviewSavingId: string | null;
 }) {
   const { nodes, edges } = buildGraph(snapshot);
   const node = nodes.find((n) => n.id === nodeId);
@@ -621,6 +793,7 @@ function Detail({
       <div className="vf-detail-meta">
         <Badge status={node.status} />
         {finding && <FindingRating finding={finding} />}
+        {finding && <HumanReviewBadge review={getHumanReview(finding)} />}
         {finding?.report?.impactCategory && (
           <span className="vf-impact-category">{finding.report.impactCategory}</span>
         )}
@@ -701,8 +874,8 @@ function Detail({
             {finding.verification?.status === "skipped" && (
               <button
                 className="vf-text-button vf-report-entry"
-                disabled={snapshot.status !== "running" || verifyingId === finding.id}
-                title={snapshot.status === "running" ? "忽略低价值阈值，立即派发 Verifier 复测" : "仅运行中的任务可发起复核"}
+                disabled={Boolean(snapshot.archived) || snapshot.status !== "running" || verifyingId === finding.id}
+                title={snapshot.archived ? "归档只读任务不可发起复核" : snapshot.status === "running" ? "忽略低价值阈值，立即派发 Verifier 复测" : "仅运行中的任务可发起复核"}
                 onClick={() => onVerify(finding.id)}
               >
                 {verifyingId === finding.id ? <LoaderCircle size={12} className="vf-spin" /> : <Shield size={13} />}
@@ -713,6 +886,12 @@ function Detail({
               <span className="vf-muted"><LoaderCircle size={11} className="vf-spin" /> Verifier 复测中…</span>
             )}
           </div>
+          <HumanReviewEditor
+            finding={finding}
+            readOnly={Boolean(snapshot.archived)}
+            saving={humanReviewSavingId === finding.id}
+            onSave={(update) => onSaveHumanReview(finding, update)}
+          />
           <div className="vf-section-heading">
             支撑事实 <span>{finding.factIds?.length ?? 0} 条</span>
           </div>
@@ -772,11 +951,17 @@ function Detail({
 export function Console({
   source,
   visible = true,
+  preferredSessionId,
   renderAgentSessions,
 }: {
   source: DataSource;
   visible?: boolean;
-  renderAgentSessions?: (active: boolean) => React.ReactNode;
+  preferredSessionId?: string;
+  renderAgentSessions?: (
+    active: boolean,
+    task?: Snapshot | null,
+    taskLoading?: boolean,
+  ) => React.ReactNode;
 }) {
   const {
     tasks,
@@ -787,20 +972,110 @@ export function Console({
     loading,
     refresh,
     synced,
+    setSnapshot,
     listSynced,
     listError,
     detailError,
     forgetTask,
-  } = useData(source, visible);
+  } = useData(source, visible, preferredSessionId);
   const [tab, setTab] = useState("chain");
   const [sessionsVisited, setSessionsVisited] = useState(false);
+  const [costReport, setCostReport] = useState<TaskCostReport | null>(null);
+  const [costLoading, setCostLoading] = useState(false);
+  const [costError, setCostError] = useState("");
+  const [costReload, setCostReload] = useState(0);
+  const refreshCosts = useCallback(() => setCostReload((n) => n + 1), []);
+  const [timelineReport, setTimelineReport] = useState<TaskTimelineReport | null>(null);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineError, setTimelineError] = useState("");
+  const [timelineReload, setTimelineReload] = useState(0);
+  const refreshTimeline = useCallback(() => setTimelineReload((n) => n + 1), []);
+  useEffect(() => {
+    setTimelineReport((cur) => (cur?.taskId === taskId ? cur : null));
+    setTimelineError("");
+    if (!visible || !taskId || tab !== "timeline" || typeof source.timeline !== "function") {
+      setTimelineLoading(false);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
+    const run = async () => {
+      setTimelineLoading(true);
+      try {
+        const next = await source.timeline!(taskId, controller.signal);
+        if (cancelled) return;
+        setTimelineReport(next);
+        setTimelineError("");
+      } catch (e) {
+        if (!cancelled && !controller.signal.aborted) {
+          setTimelineError((e as Error).message);
+        }
+      } finally {
+        if (!cancelled) {
+          setTimelineLoading(false);
+          if (source.kind === "live" && tab === "timeline") {
+            timer = setTimeout(run, s?.status === "running" ? 5000 : 15000);
+          }
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [source, taskId, visible, tab, s?.status, timelineReload]);
+  useEffect(() => {
+    setCostReport((cur) => (cur?.taskId === taskId ? cur : null));
+    setCostError("");
+    if (!visible || !taskId || typeof source.costs !== "function") {
+      setCostLoading(false);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
+    const run = async () => {
+      setCostLoading(true);
+      try {
+        const next = await source.costs!(taskId, controller.signal);
+        if (cancelled) return;
+        setCostReport(next);
+        setCostError("");
+      } catch (e) {
+        if (!cancelled && !controller.signal.aborted) {
+          setCostError((e as Error).message);
+        }
+      } finally {
+        if (!cancelled) {
+          setCostLoading(false);
+          if (source.kind === "live" && tab === "costs") {
+            timer = setTimeout(run, s?.status === "running" ? 5000 : 15000);
+          }
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [source, taskId, visible, tab, s?.status, costReload]);
   const [mode, setMode] = useState("graph");
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("display");
   const settingsId = useId();
   const settingsButton = useRef<HTMLButtonElement>(null);
+  const openSettingsTab = (nextTab: SettingsTabKey) => {
+    setSettingsTab(nextTab);
+    setSettings(true);
+  };
   const [reportView, setReportView] = useState<{ id: string; kind: ReportKind } | null>(null);
   const openReport = (id: string, kind: ReportKind = "vulnerability") => setReportView({ id, kind });
   const [theme, setTheme] = useState("light");
@@ -816,6 +1091,64 @@ export function Console({
   const [retentionNotice, setRetentionNotice] = useState<{ path?: string } | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [verifyFeedback, setVerifyFeedback] = useState<{ taskId: string; error?: string } | null>(null);
+  const [findingSort, setFindingSort] = useState<FindingSortKey>(() => readSavedFindingSort());
+  const [findingHumanFilter, setFindingHumanFilter] = useState<FindingHumanFilter>("all");
+  const [humanReviewSavingId, setHumanReviewSavingId] = useState<string | null>(null);
+  const [openReviewId, setOpenReviewId] = useState<string | null>(null);
+  const reviewChannel = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    if (source.kind !== "live" || !visible || !taskId) return;
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    try {
+      const channel = new BroadcastChannel("dsh-vulfinder:human-review");
+      reviewChannel.current = channel;
+      channel.onmessage = ({ data }) => {
+        if (data?.taskId === taskId) refresh();
+      };
+    } catch { /* Embedded browsers may only support polling. */ }
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      reviewChannel.current?.close();
+      reviewChannel.current = null;
+    };
+  }, [source, visible, taskId, refresh]);
+  const updateFindingSort = (next: FindingSortKey) => {
+    setFindingSort(next);
+    try {
+      window.localStorage?.setItem(FINDINGS_SORT_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage write errors.
+    }
+  };
+  const saveHumanReview = async (f: Finding, update: { status: HumanReviewStatus; note: string }) => {
+    if (!taskId || humanReviewSavingId || s?.archived) return;
+    const fn = source.setFindingHumanReview;
+    if (typeof fn !== "function") return;
+    setHumanReviewSavingId(f.id);
+    setVerifyFeedback(null);
+    try {
+      const result = await fn(taskId, f.id, update);
+      setSnapshot(current => current?.taskId === taskId ? {
+        ...current,
+        findings: current.findings.map(item => item.id === f.id
+          ? {
+              ...item,
+              humanReview: result.humanReview,
+              humanVerified: result.humanVerified,
+              humanVerifiedAt: result.humanVerifiedAt,
+            }
+          : item),
+      } : current);
+      refresh();
+      refreshTimeline();
+      reviewChannel.current?.postMessage({ taskId });
+    } catch (e) {
+      setVerifyFeedback({ taskId, error: (e as Error).message });
+    } finally {
+      setHumanReviewSavingId(null);
+    }
+  };
   const requestVerify = async (findingId: string) => {
     if (!s || s.status !== "running" || verifyingId) return;
     setVerifyingId(findingId);
@@ -848,6 +1181,7 @@ export function Console({
   useEffect(() => {
     setSelected(null);
     setReportView(null);
+    setOpenReviewId(null);
     setQuery("");
     setFilter("all");
     setTerminationFeedback(null);
@@ -857,12 +1191,13 @@ export function Console({
     setSelected((current) => (current === id ? null : id));
   };
   const active = s?.intents.filter((i) => i.status === "running").length ?? 0;
+  const isArchived = Boolean(s?.archived);
   const reportFinding = s?.findings.find(f => f.id === reportView?.id);
   const terminationError = terminationFeedback?.taskId === taskId ? terminationFeedback.error || s?.terminationError : s?.terminationError;
   const terminationComplete = s?.status === "done" || (s?.status === "cancelled" && s.terminationStatus === "complete" && !terminationError);
-  const canPauseTask = Boolean(s && s.status === "running");
+  const canPauseTask = Boolean(s && !isArchived && s.status === "running");
   const canResumeTask = Boolean(
-    s && ["paused", "paused_model", "paused_error", "paused_budget", "paused_env", "cancelled", "done"].includes(s.status),
+    s && !isArchived && ["paused", "paused_model", "paused_error", "paused_budget", "paused_env", "cancelled", "done"].includes(s.status),
   );
   const pauseTask = async () => {
     if (!s || !canPauseTask || lifecycleBusy.current || terminationBusy.current || deleteBusy.current) return;
@@ -970,18 +1305,32 @@ export function Console({
           <button
             className="vf-icon-button"
             aria-label="刷新任务数据"
-            onClick={refresh}
+            onClick={() => { refresh(); refreshTimeline(); refreshCosts(); }}
           >
             <RefreshCw size={15} className={loading ? "vf-spin" : ""} />
           </button>
           <button
+            className={`vf-icon-button ${settings && settingsTab === "task" ? "is-active" : ""}`}
+            aria-label="任务归档与导入导出"
+            title="任务归档与导入导出 (ZIP)"
+            onClick={() => {
+              if (settings && settingsTab === "task") setSettings(false);
+              else openSettingsTab("task");
+            }}
+          >
+            <Archive size={15} />
+          </button>
+          <button
             ref={settingsButton}
-            className={`vf-icon-button ${settings ? "is-active" : ""}`}
+            className={`vf-icon-button ${settings && settingsTab !== "task" ? "is-active" : ""}`}
             aria-label="控制台设置"
             title="控制台设置"
             aria-expanded={settings}
             aria-controls={settings ? settingsId : undefined}
-            onClick={() => setSettings(open => !open)}
+            onClick={() => {
+              if (settings) setSettings(false);
+              else openSettingsTab("display");
+            }}
           >
             <SlidersHorizontal size={15} />
           </button>
@@ -989,8 +1338,15 @@ export function Console({
       </header>
       <div className="vf-body">
         <section className="vf-task">
-          <TaskSwitcher tasks={tasks} taskId={taskId} onChange={setTaskId} onDelete={requestDelete} disabled={terminating || deleting || lifecycleAction !== null}
-            renderStatus={(status) => <Badge status={status} />} />
+          <TaskSwitcher
+            tasks={tasks}
+            taskId={taskId}
+            onChange={setTaskId}
+            onDelete={requestDelete}
+            onOpenImport={() => openSettingsTab("task")}
+            disabled={terminating || deleting || lifecycleAction !== null}
+            renderStatus={(status) => <Badge status={status} />}
+          />
           {canPauseTask && (
             <button
               className="vf-lifecycle-button is-pause"
@@ -1015,14 +1371,28 @@ export function Console({
               {lifecycleAction === "resume" ? "恢复中" : s?.status === "done" ? "继续" : "恢复"}
             </button>
           )}
-          <button className="vf-terminate-button" aria-label="终止任务"
-            title="终止当前任务及其所有 Agent 会话，保留会话记录和任务产物"
-            disabled={!s || terminating || deleting || lifecycleAction !== null || terminationComplete}
-            onClick={terminate}>
-            {terminating ? <LoaderCircle size={13} className="vf-spin" /> : <Square size={12} />}
-            {terminating ? "终止中" : terminationComplete && s?.status === "cancelled" ? "已终止" : terminationError ? "重试终止" : "终止"}
-          </button>
+          {!isArchived && (
+            <button className="vf-terminate-button" aria-label="终止任务"
+              title="终止当前任务及其所有 Agent 会话，保留会话记录和任务产物"
+              disabled={!s || terminating || deleting || lifecycleAction !== null || terminationComplete}
+              onClick={terminate}>
+              {terminating ? <LoaderCircle size={13} className="vf-spin" /> : <Square size={12} />}
+              {terminating ? "终止中" : terminationComplete && s?.status === "cancelled" ? "已终止" : terminationError ? "重试终止" : "终止"}
+            </button>
+          )}
         </section>
+        {isArchived && (
+          <div className="vf-archived-banner" role="status">
+            <span>
+              <Lock size={13} />
+              <b>归档只读模式</b>
+              仅支持浏览、查看报告与导出 ZIP，已锁定任务执行与人工审核修改。
+            </span>
+            <button type="button" onClick={() => openSettingsTab("task")}>
+              管理归档
+            </button>
+          </div>
+        )}
         {s && <TaskOverview key={s.taskId} task={s} />}
         {retentionNotice && (
           <div className="vf-retention-notice">
@@ -1051,8 +1421,20 @@ export function Console({
           </div>
         )}
         {settings && (
-          <ConsoleSettings id={settingsId} source={source} taskId={taskId} task={s}
-            onSaved={refresh} onClose={closeSettings} />
+          <ConsoleSettings
+            id={settingsId}
+            source={source}
+            taskId={taskId}
+            task={s}
+            initialTab={settingsTab}
+            onImported={(newId) => {
+              setTaskId(newId);
+              setSettings(false);
+              refresh();
+            }}
+            onSaved={() => { refresh(); refreshTimeline(); }}
+            onClose={closeSettings}
+          />
         )}
         <div className="vf-metrics">
           <div>
@@ -1102,8 +1484,17 @@ export function Console({
               icon: Shield,
               count: s?.findings.length,
             },
-            { id: "activity", label: "活动", icon: Activity },
+            { id: "timeline", label: "时间线", icon: Clock },
             { id: "sessions", label: "Agent会话", icon: Layers3 },
+            {
+              id: "costs",
+              label: "费用",
+              icon: Coins,
+              badge:
+                costReport && costReport.taskId === taskId && costReport.totals.cost > 0
+                  ? formatMoney(costReport.totals.cost, costReport.symbol)
+                  : undefined,
+            },
           ].map((t) => (
             <button
               key={t.id}
@@ -1117,6 +1508,9 @@ export function Console({
               <t.icon size={14} />
               {t.label}
               {t.count != null && <span>{t.count}</span>}
+              {"badge" in t && t.badge && (
+                <span className="vf-tab-cost-badge">{t.badge}</span>
+              )}
             </button>
           ))}
         </nav>
@@ -1127,10 +1521,11 @@ export function Console({
             aria-label="Agent会话"
           >
             {renderAgentSessions ? (
-              <>
-                <p className="vf-context-note">这里显示当前 Harness 会话。切换上方任务不会切换此处的会话。</p>
-                {renderAgentSessions(visible && tab === "sessions")}
-              </>
+              renderAgentSessions(
+                visible && tab === "sessions",
+                s,
+                loading && Boolean(taskId) && !s,
+              )
             ) : (
               <Empty
                 title="请在 Harness 侧栏中查看 Agent会话"
@@ -1139,7 +1534,31 @@ export function Console({
             )}
           </div>
         )}
-        {tab === "sessions" ? null : loading && !s ? (
+        {tab === "sessions" ? null : tab === "costs" ? (
+          <CostView
+            report={costReport?.taskId === taskId ? costReport : null}
+            loading={costLoading}
+            error={costError}
+            onRefresh={refreshCosts}
+          />
+        ) : tab === "timeline" ? (
+          <TimelineView
+            report={timelineReport?.taskId === taskId ? timelineReport : null}
+            loading={timelineLoading}
+            error={timelineError}
+            onRefresh={refreshTimeline}
+            onJumpFinding={(findingId) => {
+              setFindingHumanFilter("all");
+              setOpenReviewId(findingId);
+              setTab("findings");
+            }}
+            onJumpIntent={(intentId) => {
+              setSelected(intentId);
+              setTab("chain");
+              setMode("graph");
+            }}
+          />
+        ) : loading && !s ? (
           <div className="vf-empty" role="status">
             <LoaderCircle className="vf-spin" size={24} />
             <p>正在读取任务快照…</p>
@@ -1297,27 +1716,64 @@ export function Console({
                     onReport={openReport}
                     onVerify={requestVerify}
                     verifyingId={verifyingId}
+                    onSaveHumanReview={saveHumanReview}
+                    humanReviewSavingId={humanReviewSavingId}
                   />
                 )}
               </>
             )}
             {tab === "findings" && (() => {
-              const activeFindings = s.findings.filter((f) => f.verification?.status !== "skipped");
-              const skippedFindings = s.findings.filter((f) => f.verification?.status === "skipped");
+              const statusCounts = new Map<HumanReviewStatus, number>();
+              for (const f of s.findings) {
+                const st = getHumanReview(f).status;
+                statusCounts.set(st, (statusCounts.get(st) ?? 0) + 1);
+              }
+              const matchesHumanFilter = (f: Finding) =>
+                findingHumanFilter === "all"
+                  ? true
+                  : getHumanReview(f).status === findingHumanFilter;
+              const activeFindings = sortFindingsList(
+                s.findings.filter(
+                  (f) => f.verification?.status !== "skipped" && matchesHumanFilter(f),
+                ),
+                findingSort,
+              );
+              const skippedFindings = sortFindingsList(
+                s.findings.filter(
+                  (f) => f.verification?.status === "skipped" && matchesHumanFilter(f),
+                ),
+                findingSort,
+              );
               const renderFindingCard = (f: Finding) => {
                 const isSkipped = f.verification?.status === "skipped";
+                const review = getHumanReview(f);
+                const reviewOpen = openReviewId === f.id;
+                const isConfirmed = review.status === "confirmed" || review.status === "fixed" || review.status === "submitted";
                 return (
-                  <article className={`vf-finding-card ${isSkipped ? "is-skipped" : ""}`} key={f.id}>
+                  <article
+                    className={`vf-finding-card${isSkipped ? " is-skipped" : ""}${isConfirmed ? " is-human-verified" : ""}${review.status === "false_positive" ? " is-false-positive" : ""}`}
+                    key={f.id}
+                  >
                     <div>
                       <span className="vf-finding-tags">
                         <FindingRating finding={f} />
                         {f.report?.impactCategory && (
                           <span className="vf-impact-category">{f.report.impactCategory}</span>
                         )}
+                        <HumanReviewBadge review={review} />
                       </span>
                       <Badge status={f.verification?.status ?? f.status} />
                     </div>
                     <h3>{f.title}</h3>
+                    {review.note && !reviewOpen && (
+                      <p className="vf-hr-note-preview">
+                        <MessageSquareText size={12} />
+                        <span>
+                          <b>人工备注：</b>
+                          {review.note}
+                        </span>
+                      </p>
+                    )}
                     {f.verification?.status === "rejected" && f.verification.notes && (
                       <p className="vf-verification-summary is-rejected">
                         <b>未通过理由：</b>{f.verification.notes}
@@ -1331,6 +1787,11 @@ export function Console({
                     <p>
                       <FileCheck2 size={13} />
                       {f.evidenceIds?.length ?? 0} 份关联证据
+                      {review.reviewedAt && (
+                        <span className="vf-hr-inline-time">
+                          · 审核于 {new Date(review.reviewedAt).toLocaleString("zh-CN")}
+                        </span>
+                      )}
                     </p>
                     <div className="vf-finding-actions">
                       <button className="vf-text-button vf-report-entry" onClick={() => openReport(f.id, "vulnerability")}>
@@ -1348,8 +1809,8 @@ export function Console({
                       {isSkipped && (
                         <button
                           className="vf-text-button vf-report-entry"
-                          disabled={s.status !== "running" || verifyingId === f.id}
-                          title={s.status === "running" ? "忽略低价值阈值，立即派发 Verifier 复测" : "仅运行中的任务可发起复核"}
+                          disabled={isArchived || s.status !== "running" || verifyingId === f.id}
+                          title={isArchived ? "归档只读任务不可发起复核" : s.status === "running" ? "忽略低价值阈值，立即派发 Verifier 复测" : "仅运行中的任务可发起复核"}
                           onClick={() => requestVerify(f.id)}
                         >
                           {verifyingId === f.id ? <LoaderCircle size={12} className="vf-spin" /> : <Shield size={13} />}
@@ -1362,6 +1823,15 @@ export function Console({
                         </span>
                       )}
                       <button
+                        type="button"
+                        className={`vf-human-verify-btn${review.status !== "pending" ? " is-verified" : ""}${reviewOpen ? " is-open" : ""}`}
+                        aria-expanded={reviewOpen}
+                        onClick={() => setOpenReviewId((cur) => (cur === f.id ? null : f.id))}
+                      >
+                        <MessageSquareText size={12} />
+                        {reviewOpen ? "收起人工审核" : isArchived ? "查看审核记录" : "人工审核"}
+                      </button>
+                      <button
                         className="vf-text-button"
                         onClick={() => {
                           setSelected(f.id);
@@ -1372,6 +1842,14 @@ export function Console({
                         在意图链中查看 <ArrowUpRight size={13} />
                       </button>
                     </div>
+                    {reviewOpen && (
+                      <HumanReviewEditor
+                        finding={f}
+                        readOnly={isArchived}
+                        saving={humanReviewSavingId === f.id}
+                        onSave={(update) => saveHumanReview(f, update)}
+                      />
+                    )}
                     <details>
                       <summary>证据索引</summary>
                       {f.evidenceIds?.map((id) => (
@@ -1386,14 +1864,56 @@ export function Console({
               };
               return (
                 <div className="vf-findings">
-                  <div className="vf-list-heading">
-                    <span>自动化结果仍需人工核实</span>
-                    <span>{s.totals?.evidence ?? 0} 份证据</span>
+                  <HumanReviewSummaryBar findings={s.findings} />
+                  <div className="vf-findings-toolbar">
+                    <div className="vf-findings-filters" role="group" aria-label="人工审核状态筛选">
+                      <button
+                        type="button"
+                        className={findingHumanFilter === "all" ? "is-active" : ""}
+                        onClick={() => setFindingHumanFilter("all")}
+                      >
+                        全部 ({s.findings.length})
+                      </button>
+                      {HUMAN_REVIEW_OPTIONS.map((opt) => {
+                        const count = statusCounts.get(opt.value) ?? 0;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={findingHumanFilter === opt.value ? "is-active" : ""}
+                            title={opt.description}
+                            onClick={() => setFindingHumanFilter(opt.value)}
+                          >
+                            {opt.shortLabel} ({count})
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="vf-findings-toolbar-right">
+                      <span className="vf-findings-evidence-count">
+                        {s.totals?.evidence ?? 0} 份证据
+                      </span>
+                      <label className="vf-findings-sort">
+                        <ArrowUpDown size={12} />
+                        <select
+                          aria-label="漏洞发现排序方式"
+                          value={findingSort}
+                          onChange={(e) => updateFindingSort(e.target.value as FindingSortKey)}
+                        >
+                          <option value="cvss-desc">CVSS 评分从高到低</option>
+                          <option value="cvss-asc">CVSS 评分从低到高</option>
+                          <option value="human-first">人工审核状态优先</option>
+                          <option value="verified-first">自动复核状态优先</option>
+                          <option value="newest">最新发现优先</option>
+                          <option value="default">默认发现顺序</option>
+                        </select>
+                      </label>
+                    </div>
                   </div>
                   {verifyFeedback?.taskId === taskId && verifyFeedback.error && (
                     <div className="vf-alert" role="alert">
                       <Unplug size={14} />
-                      <span><b>无法发起复核</b>{verifyFeedback.error}</span>
+                      <span><b>操作失败</b>{verifyFeedback.error}</span>
                     </div>
                   )}
                   {!s.findings.length && (
@@ -1402,7 +1922,15 @@ export function Console({
                       detail="系统输出会显示在这里。自动复核的结论仍需人工判断。"
                     />
                   )}
-                  {s.findings.length > 0 && !activeFindings.length && (
+                  {s.findings.length > 0 &&
+                    !activeFindings.length &&
+                    !skippedFindings.length && (
+                      <Empty
+                        title="当前审核状态下暂无漏洞发现"
+                        detail="可在发现卡片点击「人工审核」更新审核状态，或切换到「全部」查看所有记录。"
+                      />
+                    )}
+                  {s.findings.length > 0 && !activeFindings.length && skippedFindings.length > 0 && (
                     <p className="vf-muted vf-skipped-empty-note">
                       以下 {skippedFindings.length} 条未自动复核的记录已默认折叠。
                     </p>
@@ -1421,48 +1949,6 @@ export function Console({
                 </div>
               );
             })()}
-            {tab === "activity" && (
-              <div className="vf-activity">
-                <div className="vf-list-heading">
-                  <span>最近里程碑</span>
-                  <span>最多 40 条</span>
-                </div>
-                {!s.milestones?.length && (
-                  <Empty
-                    title="还没有活动记录"
-                    detail="任务里程碑将按时间倒序显示。"
-                  />
-                )}
-                {[...(s.milestones ?? [])]
-                  .sort((a, b) => b.seq - a.seq)
-                  .map((m) => (
-                    <div className="vf-event" key={m.seq}>
-                      <span className="vf-event-dot" />
-                      <div>
-                        <div>
-                          <strong>
-                            {(
-                              {
-                                finding_reported: "记录漏洞发现",
-                                worker_started: "Worker 开始探索",
-                                agent_resumed: "复用原会话恢复 Agent",
-                                intent_done: "意图执行完成",
-                                task_done: "任务完成",
-                                resumed: "任务已恢复",
-                                reopened: "任务重新开启",
-                                pause_requested: "请求暂停任务",
-                                recovered_stale_owner: "异常中断状态恢复",
-                              } as Record<string, string>
-                            )[m.name] ?? m.name}
-                          </strong>
-                          <time>{time(m.at)}</time>
-                        </div>
-                        <p>{textOf(m.detail || m.data) || "任务状态已更新"}</p>
-                      </div>
-                    </div>
-                  ))}
-              </div>
-            )}
             <details className="vf-agents">
               <summary className="vf-section-heading">
                 <span>
